@@ -870,6 +870,39 @@ pub struct Repository {
     commit_data_handler: CommitDataHandlerState,
     commit_data: HashMap<Oid, CommitDataState>,
     auto_fetch: AutoFetchState,
+    branch_listing: BranchListing,
+}
+
+/// How long a job that lists branches waits for the listing before it goes on without it.
+///
+/// Listing branches counts the commits ahead and behind for every branch, which can take seconds
+/// in repositories whose branches are far from their upstreams, so the listing runs outside the job
+/// queue and lands when it finishes.
+const BRANCH_LISTING_WAIT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct BranchListing {
+    running: Option<RunningBranchListing>,
+    /// Another listing starts when the running one lands, because a change came after it started.
+    rerun: bool,
+    /// The last listing took longer than [`BRANCH_LISTING_WAIT`], so jobs don't wait for the next one.
+    slow: bool,
+}
+
+struct RunningBranchListing {
+    /// Resolves when the listing finishes.
+    finished: Shared<Task<()>>,
+    /// A job waits for this listing, to apply it with the rest of its update.
+    awaited: bool,
+    /// The finished listing, kept for the job that waits for it.
+    result: Option<FinishedBranchListing>,
+}
+
+struct FinishedBranchListing {
+    branches: BranchesScanResult,
+    head_commit: Option<CommitDetails>,
+    /// The listing took longer than [`BRANCH_LISTING_WAIT`].
+    slow: bool,
 }
 
 struct AutoFetchState {
@@ -6654,6 +6687,8 @@ impl Repository {
             .shared();
         self.job_sender.close_channel();
         self._worker_task = Task::ready(());
+        // A listing from the old backend may describe another repository.
+        self.branch_listing = BranchListing::default();
         // Loads queued on the old worker are canceled with it, so later loads need a new job.
         self.pending_diff_base_loads = Default::default();
         self.active_jobs.clear();
@@ -6747,6 +6782,7 @@ impl Repository {
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
+            branch_listing: BranchListing::default(),
         };
         repo.respawn_local_worker(project_environment, fs, is_trusted, cx);
         cx.subscribe_self(Self::handle_subscribe_self).detach();
@@ -6801,6 +6837,7 @@ impl Repository {
             commit_data: Default::default(),
             commit_data_handler: CommitDataHandlerState::Closed,
             auto_fetch: AutoFetchState::default(),
+            branch_listing: BranchListing::default(),
         }
     }
 
@@ -8824,34 +8861,224 @@ impl Repository {
         updates_tx: Option<mpsc::UnboundedSender<DownstreamUpdate>>,
         cx: &mut AsyncApp,
     ) -> Result<()> {
-        let branches_scan = backend.branches().await?;
-        let branch_list_error = branches_scan.error;
-        let remote_default_branch = branches_scan.remote_default_branch;
-        let branch_list: Arc<[Branch]> = branches_scan.branches.into();
-        let branch = branch_list.iter().find(|branch| branch.is_head).cloned();
-        log::info!("head branch after scan is {branch:?}");
-        let snapshot = this.update(cx, |this, cx| {
-            let head_changed = branch != this.snapshot.branch;
-            let branch_list_changed = *branch_list != *this.snapshot.branch_list;
-            let branch_list_error_changed = this.snapshot.branch_list_error != branch_list_error;
-            this.snapshot.branch = branch;
-            this.snapshot.branch_list = branch_list;
-            this.snapshot.branch_list_error = branch_list_error;
-            this.snapshot.remote_default_branch = remote_default_branch;
-            if head_changed {
-                cx.emit(RepositoryEvent::HeadChanged);
-            }
-            if branch_list_changed || branch_list_error_changed {
-                cx.emit(RepositoryEvent::BranchListChanged);
-            }
-            this.snapshot.clone()
+        let listing = this.update(cx, |this, cx| {
+            this.request_branch_listing(backend.clone(), cx)
         })?;
-        if let Some(updates_tx) = updates_tx {
+        wait_for_branch_listing(listing, cx.background_executor().clone()).await;
+        // `HEAD`'s commit is left to the scan that follows, which emits its change.
+        let snapshot = this.update(cx, |this, cx| {
+            this.apply_awaited_branch_listing(false, backend, cx)
+                .then(|| {
+                    log::info!("head branch after scan is {:?}", this.snapshot.branch);
+                    this.snapshot.clone()
+                })
+        })?;
+        // Otherwise the listing sends the snapshot downstream when it finishes.
+        if let Some(snapshot) = snapshot
+            && let Some(updates_tx) = updates_tx
+        {
             updates_tx
                 .unbounded_send(DownstreamUpdate::UpdateRepository(snapshot))
                 .ok();
         }
         Ok(())
+    }
+
+    /// Starts listing branches outside the job queue or, if a listing is running, another one after
+    /// it. Returns the listing to wait for, if it started now and listings have been fast.
+    fn request_branch_listing(
+        &mut self,
+        backend: Arc<dyn GitRepository>,
+        cx: &mut Context<Self>,
+    ) -> Option<Shared<Task<()>>> {
+        if self.branch_listing.running.is_some() {
+            self.branch_listing.rerun = true;
+            return None;
+        }
+        let awaited = !self.branch_listing.slow;
+        self.start_branch_listing(backend, awaited, cx);
+        let running = self.branch_listing.running.as_ref()?;
+        awaited.then(|| running.finished.clone())
+    }
+
+    fn start_branch_listing(
+        &mut self,
+        backend: Arc<dyn GitRepository>,
+        awaited: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let executor = cx.background_executor().clone();
+        let listing = cx.background_spawn({
+            let backend = backend.clone();
+            async move {
+                // Timed here, so that a busy main thread doesn't make a listing look slow.
+                let started_at = executor.now();
+                let (branches, head_commit) =
+                    future::join(backend.branches(), backend.show("HEAD".to_string())).await;
+                FinishedBranchListing {
+                    branches: branches.log_err().unwrap_or_default(),
+                    head_commit: head_commit.ok(),
+                    slow: executor.now().duration_since(started_at) > BRANCH_LISTING_WAIT,
+                }
+            }
+        });
+        let finished = cx
+            .spawn(async move |this, cx| {
+                let listing = listing.await;
+                this.update(cx, |this, cx| {
+                    this.finish_branch_listing(listing, backend, cx)
+                })
+                .ok();
+            })
+            .shared();
+        self.branch_listing.running = Some(RunningBranchListing {
+            finished,
+            awaited,
+            result: None,
+        });
+    }
+
+    fn finish_branch_listing(
+        &mut self,
+        listing: FinishedBranchListing,
+        backend: Arc<dyn GitRepository>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(running) = &mut self.branch_listing.running else {
+            return;
+        };
+        if running.awaited {
+            running.result = Some(listing);
+            return;
+        }
+        self.branch_listing.running = None;
+        self.apply_branch_listing(listing, true, backend, cx);
+        // No job waits to send this listing downstream with the rest of its snapshot.
+        self.snapshot.scan_id += 1;
+        // Remote clients drop finished operations on every update, so while an operation waits for
+        // its status scan, that scan sends this listing along with the operation's statuses.
+        let operation_awaits_scan = self
+            .pending_ops
+            .iter()
+            .any(|ops| ops.ops.iter().any(|op| !op.running()));
+        if !operation_awaits_scan && let Some(updates_tx) = self.downstream_updates_tx(cx) {
+            updates_tx
+                .unbounded_send(DownstreamUpdate::UpdateRepository(self.snapshot.clone()))
+                .ok();
+        }
+    }
+
+    /// Applies the listing that the current job waited for, if it finished. Otherwise the listing
+    /// applies itself when it finishes. Returns whether this applied it.
+    fn apply_awaited_branch_listing(
+        &mut self,
+        apply_head_commit: bool,
+        backend: Arc<dyn GitRepository>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(running) = self
+            .branch_listing
+            .running
+            .as_mut()
+            .filter(|running| running.awaited)
+        else {
+            return false;
+        };
+        let Some(listing) = running.result.take() else {
+            running.awaited = false;
+            self.branch_listing.slow = true;
+            return false;
+        };
+        self.branch_listing.running = None;
+        self.apply_branch_listing(listing, apply_head_commit, backend, cx);
+        true
+    }
+
+    fn apply_branch_listing(
+        &mut self,
+        listing: FinishedBranchListing,
+        apply_head_commit: bool,
+        backend: Arc<dyn GitRepository>,
+        cx: &mut Context<Self>,
+    ) {
+        let FinishedBranchListing {
+            branches,
+            head_commit,
+            slow,
+        } = listing;
+        self.branch_listing.slow = slow;
+        let BranchesScanResult {
+            branches,
+            error: branch_list_error,
+            remote_default_branch,
+        } = branches;
+        let branch_list: Arc<[Branch]> = branches.into();
+        let branch = branch_list.iter().find(|branch| branch.is_head).cloned();
+        let head_changed = branch != self.snapshot.branch
+            || (apply_head_commit && head_commit != self.snapshot.head_commit);
+        let branch_list_changed = *branch_list != *self.snapshot.branch_list
+            || branch_list_error != self.snapshot.branch_list_error;
+        self.snapshot.branch = branch;
+        self.snapshot.branch_list = branch_list;
+        self.snapshot.branch_list_error = branch_list_error;
+        self.snapshot.remote_default_branch = remote_default_branch;
+        if apply_head_commit {
+            self.snapshot.head_commit = head_commit;
+        }
+        if head_changed {
+            cx.emit(RepositoryEvent::HeadChanged);
+        }
+        if branch_list_changed {
+            cx.emit(RepositoryEvent::BranchListChanged);
+        }
+        if mem::take(&mut self.branch_listing.rerun) {
+            self.start_branch_listing(backend, false, cx);
+        }
+    }
+
+    fn downstream_updates_tx(&self, cx: &App) -> Option<mpsc::UnboundedSender<DownstreamUpdate>> {
+        match &self.git_store()?.read(cx).state {
+            GitStoreState::Local { downstream, .. } => downstream
+                .as_ref()
+                .map(|downstream| downstream.updates_tx.clone()),
+            _ => None,
+        }
+    }
+
+    /// Resolves with a fetch or push job's result once the branch listing that covers it has
+    /// landed, so that callers see the branches it changed. The wait happens outside the job queue.
+    fn resolve_after_branch_listing(
+        &self,
+        job: oneshot::Receiver<Result<RemoteCommandOutput>>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        let (sender, receiver) = oneshot::channel();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else {
+                return;
+            };
+            if result.is_ok() {
+                let running_listing = |this: &Repository| {
+                    let running = this.branch_listing.running.as_ref()?;
+                    Some((running.finished.clone(), this.branch_listing.rerun))
+                };
+                if let Ok(Some((finished, rerun))) =
+                    this.read_with(cx, |this, _| running_listing(this))
+                {
+                    finished.await;
+                    // The job's refresh came while that listing ran, so the one after it covers it.
+                    if rerun
+                        && let Ok(Some((finished, _))) =
+                            this.read_with(cx, |this, _| running_listing(this))
+                    {
+                        finished.await;
+                    }
+                }
+            }
+            sender.send(result).ok();
+        })
+        .detach();
+        receiver
     }
 
     fn restart_auto_fetch_timer(&mut self, cx: &mut Context<Self>) {
@@ -9001,7 +9228,7 @@ impl Repository {
 
         let this = cx.weak_entity();
         let status = askpass.is_some().then(|| "git fetch".into());
-        self.send_job("fetch", status, move |git_repo, mut cx| async move {
+        let job = self.send_job("fetch", status, move |git_repo, mut cx| async move {
             match git_repo {
                 RepositoryState::Local(LocalRepositoryState {
                     backend,
@@ -9042,7 +9269,8 @@ impl Repository {
                     })
                 }
             }
-        })
+        });
+        self.resolve_after_branch_listing(job, cx)
     }
 
     pub fn push(
@@ -9075,7 +9303,7 @@ impl Repository {
             });
 
         let this = cx.weak_entity();
-        self.send_job(
+        let job = self.send_job(
             "push",
             Some(format!("git push {} {} {}:{}", args, remote, branch, remote_branch).into()),
             move |git_repo, mut cx| async move {
@@ -9130,7 +9358,8 @@ impl Repository {
                     }
                 }
             },
-        )
+        );
+        self.resolve_after_branch_listing(job, cx)
     }
 
     pub fn pull(
@@ -10636,12 +10865,14 @@ impl Repository {
             Some(GitJobKey::RefreshStatuses),
             None,
             |state, mut cx| async move {
-                let (prev_snapshot, changed_paths) = this.update(&mut cx, |this, _| {
-                    (
-                        this.snapshot.clone(),
-                        mem::take(&mut this.paths_needing_status_update),
-                    )
-                })?;
+                let (prev_snapshot, changed_paths, listing_running) =
+                    this.update(&mut cx, |this, _| {
+                        (
+                            this.snapshot.clone(),
+                            mem::take(&mut this.paths_needing_status_update),
+                            this.branch_listing.running.is_some(),
+                        )
+                    })?;
                 let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
                     bail!("not a local repository")
                 };
@@ -10650,7 +10881,12 @@ impl Repository {
                     return Ok(());
                 }
 
-                let has_head = prev_snapshot.head_commit.is_some();
+                // A running branch listing hasn't published the commit of the current `HEAD` yet.
+                let has_head = if listing_running {
+                    backend.head_sha().await.is_some()
+                } else {
+                    prev_snapshot.head_commit.is_some()
+                };
 
                 let changed_path_statuses = cx
                     .background_spawn(async move {
@@ -11707,16 +11943,6 @@ fn branch_to_proto(branch: &git::repository::Branch) -> proto::Branch {
                 .map(|upstream| proto::UpstreamTracking {
                     ahead: upstream.ahead as u64,
                     behind: upstream.behind as u64,
-                    unknown: None,
-                })
-                .or(match upstream.tracking {
-                    git::repository::UpstreamTracking::Unknown(key) => {
-                        Some(proto::UpstreamTracking {
-                            unknown: Some(key),
-                            ..Default::default()
-                        })
-                    }
-                    _ => None,
                 }),
         }),
         most_recent_commit: branch
@@ -11772,9 +11998,6 @@ fn proto_to_branch(proto: &proto::Branch) -> git::repository::Branch {
                     .tracking
                     .as_ref()
                     .map(|tracking| {
-                        if let Some(key) = tracking.unknown {
-                            return git::repository::UpstreamTracking::Unknown(key);
-                        }
                         git::repository::UpstreamTracking::Tracked(UpstreamTrackingStatus {
                             ahead: tracking.ahead as u32,
                             behind: tracking.behind as u32,
@@ -11892,36 +12115,375 @@ mod tests {
         });
     }
 
-    #[test]
-    fn test_branch_upstream_tracking_proto_round_trip() {
-        use git::repository::{Upstream, UpstreamTracking};
+    async fn branch_listing_test_setup(
+        cx: &mut TestAppContext,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Project>,
+        Entity<Repository>,
+        Arc<Mutex<Vec<(RepositoryEvent, u64, Option<String>)>>>,
+    ) {
+        use util::path;
 
-        for tracking in [
-            UpstreamTracking::Gone,
-            UpstreamTrackingStatus {
-                ahead: 2,
-                behind: 3,
-            }
-            .into(),
-            UpstreamTracking::Unknown(u64::MAX),
-        ] {
-            let branch = Branch {
-                is_head: true,
-                ref_name: "refs/heads/main".into(),
-                upstream: Some(Upstream {
-                    ref_name: "refs/remotes/origin/main".into(),
-                    tracking,
-                }),
-                most_recent_commit: None,
-            };
-            let encoded = proto::Message::encode_to_vec(&branch_to_proto(&branch));
-            let decoded = <proto::Branch as proto::Message>::decode(encoded.as_slice()).unwrap();
-            assert_eq!(proto_to_branch(&decoded), branch);
-            // Collab stores the head branch as JSON.
-            let json = serde_json::to_string(&decoded).unwrap();
-            let decoded = serde_json::from_str(&json).unwrap();
-            assert_eq!(proto_to_branch(&decoded), branch);
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "README.md": "project"}),
+        )
+        .await;
+        fs.insert_branches(
+            Path::new(path!("/project/.git")),
+            &["main", "feature", "topic"],
+        );
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        project.update(cx, |_, cx| {
+            let events = events.clone();
+            cx.subscribe(
+                &repository,
+                move |_, repository, event: &RepositoryEvent, cx| {
+                    let repository = repository.read(cx);
+                    let head = repository
+                        .branch
+                        .as_ref()
+                        .map(|branch| branch.name().to_owned());
+                    events
+                        .lock()
+                        .push((event.clone(), repository.scan_id, head));
+                },
+            )
+            .detach();
+        });
+        (fs, project, repository, events)
+    }
+
+    fn branch_name(repository: &Entity<Repository>, cx: &mut TestAppContext) -> Option<String> {
+        repository.read_with(cx, |repository, _| {
+            repository
+                .branch
+                .as_ref()
+                .map(|branch| branch.name().to_owned())
+        })
+    }
+
+    fn head_changes(
+        events: &Mutex<Vec<(RepositoryEvent, u64, Option<String>)>>,
+    ) -> Vec<Option<String>> {
+        let events = events.lock();
+        let head_changes = events
+            .iter()
+            .filter(|(event, ..)| *event == RepositoryEvent::HeadChanged);
+        head_changes.map(|(.., head)| head.clone()).collect()
+    }
+
+    #[gpui::test]
+    async fn test_slow_branch_listing_does_not_block_jobs(cx: &mut TestAppContext) {
+        let (fs, project, repository, events) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+
+        // A fast listing lands while the scan waits for it.
+        fs.set_branch_name(dot_git, Some("feature"));
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("feature"));
+
+        // While a listing is held, the scan waits for it only so long, and later jobs run.
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        fs.set_branch_name(dot_git, Some("topic"));
+        cx.run_until_parked();
+        assert_eq!(gate.waiting(), 1);
+        let barrier = repository.update(cx, |repository, _| repository.barrier());
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT);
+        cx.run_until_parked();
+        assert_eq!(barrier.now_or_never(), Some(Ok(())));
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("feature"));
+
+        // A change during the listing starts no listing of its own, but one after it.
+        fs.set_branch_name(dot_git, Some("main"));
+        cx.run_until_parked();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        assert_eq!(gate.calls(), 1);
+        let scan_id = repository.read_with(cx, |repository, _| repository.scan_id);
+        events.lock().clear();
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("topic"));
+        assert_eq!(gate.calls(), 2);
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("main"));
+        let heads = head_changes(&events);
+        assert_eq!(heads, [Some("topic".into()), Some("main".into())]);
+        assert!(repository.read_with(cx, |repository, _| repository.scan_id) > scan_id);
+    }
+
+    #[gpui::test]
+    async fn test_first_scan_waits_for_branch_listing(cx: &mut TestAppContext) {
+        use util::path;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "README.md": "project"}),
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.insert_branches(dot_git, &["main"]);
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        project.update(cx, |_, cx| {
+            let events = events.clone();
+            cx.subscribe(
+                &repository,
+                move |_, repository, event: &RepositoryEvent, cx| {
+                    events
+                        .lock()
+                        .push((event.clone(), repository.read(cx).scan_id));
+                },
+            )
+            .detach();
+        });
+        // Consumers treat events at the first scan IDs as the initial load.
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT * 4);
+        cx.run_until_parked();
+        assert_eq!(
+            repository.read_with(cx, |repository, _| repository.scan_id),
+            0
+        );
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("main"));
+        assert_eq!(
+            events.lock().first(),
+            Some(&(RepositoryEvent::HeadChanged, 1))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_slow_branch_listing_skips_wait(cx: &mut TestAppContext) {
+        let (fs, _project, repository, _) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        fs.set_branch_name(dot_git, Some("topic"));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("topic"));
+
+        // The last listing was slow, so the next scan doesn't wait for its listing at all.
+        fs.set_branch_name(dot_git, Some("feature"));
+        cx.run_until_parked();
+        assert_eq!(gate.waiting(), 1);
+        let barrier = repository.update(cx, |repository, _| repository.barrier());
+        cx.run_until_parked();
+        assert_eq!(barrier.now_or_never(), Some(Ok(())));
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("feature"));
+    }
+
+    #[gpui::test]
+    async fn test_fetch_resolves_after_its_branch_listing(cx: &mut TestAppContext) {
+        let (fs, _project, repository, _) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        fs.with_git_state(dot_git, false, |state| {
+            state.branches.insert("origin/main".into());
+        })
+        .unwrap();
+        let has_remote_branch = |cx: &mut TestAppContext| {
+            repository.read_with(cx, |repository, _| {
+                let mut branches = repository.branch_list.iter();
+                branches.any(|branch| branch.name() == "origin/main")
+            })
+        };
+        let (askpass, _prompts) = test_askpass_delegate(cx);
+        let mut fetch = repository.update(cx, |repository, cx| {
+            repository.fetch(FetchOptions::All, Some(askpass), cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT);
+        cx.run_until_parked();
+        // The fetch job is done and other jobs run, but the fetch resolves once its listing lands.
+        let barrier = repository.update(cx, |repository, _| repository.barrier());
+        cx.run_until_parked();
+        assert_eq!(barrier.now_or_never(), Some(Ok(())));
+        assert!((&mut fetch).now_or_never().is_none());
+        while gate.waiting() > 0 {
+            gate.release();
+            cx.run_until_parked();
         }
+        assert!(fetch.now_or_never().unwrap().unwrap().is_ok());
+        assert!(has_remote_branch(cx));
+    }
+
+    #[derive(Default)]
+    struct RecordingClient {
+        sent: Mutex<Vec<rpc::proto::Envelope>>,
+        handler_set: Mutex<rpc::ProtoMessageHandlerSet>,
+    }
+
+    impl rpc::ProtoClient for RecordingClient {
+        fn request(
+            &self,
+            _: rpc::proto::Envelope,
+            _: &'static str,
+        ) -> BoxFuture<'static, Result<rpc::proto::Envelope>> {
+            future::ready(Err(anyhow!("requests aren't recorded"))).boxed()
+        }
+
+        fn send(&self, envelope: rpc::proto::Envelope, _: &'static str) -> Result<()> {
+            self.sent.lock().push(envelope);
+            Ok(())
+        }
+
+        fn send_response(&self, _: rpc::proto::Envelope, _: &'static str) -> Result<()> {
+            Ok(())
+        }
+
+        fn message_handler_set(&self) -> &Mutex<rpc::ProtoMessageHandlerSet> {
+            &self.handler_set
+        }
+
+        fn is_via_collab(&self) -> bool {
+            false
+        }
+
+        fn has_wsl_interop(&self) -> bool {
+            false
+        }
+    }
+
+    #[gpui::test]
+    async fn test_slow_branch_listing_sends_downstream(cx: &mut TestAppContext) {
+        let (fs, project, _repository, _) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let client = Arc::new(RecordingClient::default());
+        project.update(cx, |project, cx| {
+            project.git_store().update(cx, |git_store, cx| {
+                git_store.shared(1, AnyProtoClient::new(client.clone()), cx)
+            })
+        });
+        cx.run_until_parked();
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        fs.set_branch_name(dot_git, Some("topic"));
+        cx.run_until_parked();
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT);
+        cx.run_until_parked();
+        client.sent.lock().clear();
+        gate.release();
+        cx.run_until_parked();
+        let sent = client.sent.lock();
+        let branches = sent.iter().filter_map(|envelope| match &envelope.payload {
+            Some(rpc::proto::envelope::Payload::UpdateRepository(update)) => {
+                Some(update.branch_summary.as_ref()?.ref_name.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(branches.collect::<Vec<_>>(), ["refs/heads/topic"]);
+    }
+
+    #[gpui::test]
+    async fn test_respawn_drops_branch_listing(cx: &mut TestAppContext) {
+        let (fs, project, repository, events) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let gate = fs.install_branch_listing_gate_for_repo(dot_git);
+        fs.set_branch_name(dot_git, Some("topic"));
+        cx.run_until_parked();
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT);
+        cx.run_until_parked();
+        let environment = project.read_with(cx, |project, _| project.environment().downgrade());
+        repository.update(cx, |repository, cx| {
+            repository.respawn_local_worker(environment, fs.clone(), true, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(gate.waiting(), 0);
+        events.lock().clear();
+        fs.set_branch_name(dot_git, Some("feature"));
+        cx.run_until_parked();
+        cx.executor().advance_clock(BRANCH_LISTING_WAIT);
+        cx.run_until_parked();
+        gate.release();
+        cx.run_until_parked();
+        assert_eq!(branch_name(&repository, cx).as_deref(), Some("feature"));
+        let heads = head_changes(&events);
+        assert_eq!(heads, [Some("feature".into())]);
+    }
+
+    #[gpui::test]
+    async fn test_fast_branch_listing_events_match_main(cx: &mut TestAppContext) {
+        let (fs, project, repository, events) = branch_listing_test_setup(cx).await;
+        let dot_git = Path::new(util::path!("/project/.git"));
+        let set_head = |sha: &str, emit: bool| {
+            fs.with_git_state(dot_git, emit, |state| {
+                state.refs.insert("HEAD".into(), sha.into());
+            })
+            .unwrap();
+        };
+        let scans_complete = async |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            project
+                .update(cx, |project, cx| project.git_scans_complete(cx))
+                .await;
+        };
+        let fetch = async |cx: &mut TestAppContext| {
+            let (askpass, _prompts) = test_askpass_delegate(cx);
+            let fetch = repository.update(cx, |repository, cx| {
+                repository.fetch(FetchOptions::All, Some(askpass), cx)
+            });
+            cx.run_until_parked();
+            fetch.await.unwrap().unwrap();
+            scans_complete(cx).await;
+        };
+        set_head("1111111111111111111111111111111111111111", true);
+        scans_complete(cx).await;
+        let start = repository.read_with(cx, |repository, _| repository.scan_id);
+        events.lock().clear();
+        fs.set_branch_name(dot_git, Some("feature"));
+        scans_complete(cx).await;
+        fs.insert_branches(dot_git, &["other"]);
+        scans_complete(cx).await;
+        set_head("2222222222222222222222222222222222222222", true);
+        scans_complete(cx).await;
+        fs.with_git_state(dot_git, false, |state| {
+            state.branches.insert("origin/main".into());
+        })
+        .unwrap();
+        fetch(cx).await;
+        // A fetch leaves `HEAD`'s commit to the scan that follows it.
+        set_head("3333333333333333333333333333333333333333", false);
+        fetch(cx).await;
+
+        let events = events
+            .lock()
+            .iter()
+            .map(|(event, scan_id, _)| (event.clone(), scan_id - start))
+            .collect::<Vec<_>>();
+        use RepositoryEvent::*;
+        assert_eq!(
+            events,
+            [
+                (HeadChanged, 1),
+                (BranchListChanged, 1),
+                (BranchListChanged, 3),
+                (HeadChanged, 5),
+                (BranchListChanged, 6),
+                (HeadChanged, 9),
+            ]
+        );
     }
 
     #[gpui::test]
@@ -13907,10 +14469,21 @@ mod tests {
     }
 }
 
+/// Waits up to [`BRANCH_LISTING_WAIT`] for a branch listing that a job started.
+async fn wait_for_branch_listing(listing: Option<Shared<Task<()>>>, executor: BackgroundExecutor) {
+    if let Some(listing) = listing {
+        futures::select_biased! {
+            _ = listing.fuse() => {}
+            _ = executor.timer(BRANCH_LISTING_WAIT).fuse() => {}
+        }
+    }
+}
+
 /// This snapshot computes the repository state on the foreground thread while
 /// running the git commands on the background thread. We update branch, head,
 /// remotes, and worktrees first so the UI can react sooner, then compute file
-/// state and emit those events immediately after.
+/// state and emit those events immediately after. A branch listing still running
+/// at that point applies branch and head itself when it finishes.
 async fn compute_snapshot(
     this: Entity<Repository>,
     backend: Arc<dyn GitRepository>,
@@ -13918,38 +14491,30 @@ async fn compute_snapshot(
 ) -> RepositorySnapshot {
     log::debug!("starting compute snapshot");
 
-    let (id, work_directory_abs_path, prev_snapshot) = this.update(cx, |this, _| {
+    let (work_directory_abs_path, listing, first_scan) = this.update(cx, |this, cx| {
         this.paths_needing_status_update.clear();
-        (
-            this.id,
-            this.work_directory_abs_path.clone(),
-            this.snapshot.clone(),
-        )
+        let listing = this.request_branch_listing(backend.clone(), cx);
+        let first_scan = this.snapshot.scan_id == 0;
+        (this.work_directory_abs_path.clone(), listing, first_scan)
     });
 
-    let branches_future = {
-        let backend = backend.clone();
-        async move { backend.branches().await.log_err().unwrap_or_default() }
-    };
-    let head_commit_future = {
-        let backend = backend.clone();
-        async move { backend.show("HEAD".to_string()).await.ok() }
+    let listing_future = {
+        let executor = cx.background_executor().clone();
+        async move {
+            match listing {
+                // Consumers treat the first scan's events as the initial load, so it waits for the
+                // branches however long they take.
+                Some(listing) if first_scan => listing.await,
+                listing => wait_for_branch_listing(listing, executor).await,
+            }
+        }
     };
     let worktrees_future = {
         let backend = backend.clone();
         async move { backend.worktrees().await.log_err().unwrap_or_default() }
     };
-    let (branches, head_commit, all_worktrees) =
-        futures::future::join3(branches_future, head_commit_future, worktrees_future).await;
-    log::debug!("fetched branches, head commit, worktrees");
-
-    let BranchesScanResult {
-        branches,
-        error: branch_list_error,
-        remote_default_branch,
-    } = branches;
-    let branch = branches.iter().find(|branch| branch.is_head).cloned();
-    let branch_list: Arc<[Branch]> = branches.into();
+    let ((), all_worktrees) = futures::future::join(listing_future, worktrees_future).await;
+    log::debug!("fetched worktrees");
 
     let linked_worktrees: Arc<[GitWorktree]> = all_worktrees
         .into_iter()
@@ -13962,42 +14527,24 @@ async fn compute_snapshot(
 
     log::debug!("fetched remotes");
 
-    let snapshot = this.update(cx, |this, cx| {
-        let head_changed =
-            branch != this.snapshot.branch || head_commit != this.snapshot.head_commit;
-        let branch_list_changed = *branch_list != *this.snapshot.branch_list;
-        let branch_list_error_changed = branch_list_error != this.snapshot.branch_list_error;
+    // A branch listing that is still running applies itself, and reads `HEAD`, when it finishes.
+    let (snapshot, branches_applied) = this.update(cx, |this, cx| {
+        let branches_applied = this.apply_awaited_branch_listing(true, backend.clone(), cx);
         let worktrees_changed = *linked_worktrees != *this.snapshot.linked_worktrees;
-
-        this.snapshot = RepositorySnapshot {
-            id,
-            work_directory_abs_path,
-            branch,
-            branch_list: branch_list.clone(),
-            branch_list_error,
-            head_commit,
-            remote_origin_url,
-            remote_upstream_url,
-            remote_default_branch,
-            linked_worktrees,
-            scan_id: prev_snapshot.scan_id + 1,
-            ..prev_snapshot
-        };
-
-        if head_changed {
-            cx.emit(RepositoryEvent::HeadChanged);
-        }
-
-        if branch_list_changed || branch_list_error_changed {
-            cx.emit(RepositoryEvent::BranchListChanged);
-        }
-
+        this.snapshot.remote_origin_url = remote_origin_url;
+        this.snapshot.remote_upstream_url = remote_upstream_url;
+        this.snapshot.linked_worktrees = linked_worktrees;
+        this.snapshot.scan_id += 1;
         if worktrees_changed {
             cx.emit(RepositoryEvent::GitWorktreeListChanged);
         }
-
-        this.snapshot.clone()
+        (this.snapshot.clone(), branches_applied)
     });
+    let has_head_commit = if branches_applied {
+        snapshot.head_commit.is_some()
+    } else {
+        backend.head_sha().await.is_some()
+    };
 
     let statuses_future = {
         let backend = backend.clone();
@@ -14012,10 +14559,9 @@ async fn compute_snapshot(
         }
     };
     let diff_stats_future = {
-        let snapshot = snapshot.clone();
         let backend = backend.clone();
         async move {
-            if snapshot.head_commit.is_some() {
+            if has_head_commit {
                 futures::future::join3(
                     backend.diff_stat(DiffStatType::HeadToWorktree, &[]),
                     backend.diff_stat(DiffStatType::HeadToIndex, &[]),

@@ -5308,7 +5308,7 @@ impl GitPanel {
                     branch
                         .upstream
                         .as_ref()
-                        .filter(|u| !matches!(u.tracking, UpstreamTracking::Gone))
+                        .filter(|u| matches!(u.tracking, UpstreamTracking::Tracked(_)))
                         .and_then(|u| u.branch_name())
                         .unwrap_or_else(|| branch.name())
                         .to_owned()
@@ -5393,7 +5393,7 @@ impl GitPanel {
         let source_branch = branch
             .upstream
             .as_ref()
-            .filter(|upstream| !matches!(upstream.tracking, UpstreamTracking::Gone))
+            .filter(|upstream| matches!(upstream.tracking, UpstreamTracking::Tracked(_)))
             .and_then(|upstream| upstream.branch_name())
             .ok_or_else(|| anyhow::anyhow!("No remote configured for repository"))?;
 

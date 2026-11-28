@@ -55,7 +55,7 @@ mod fake_git_repo;
 #[cfg(feature = "test-support")]
 use collections::{BTreeMap, btree_map};
 #[cfg(feature = "test-support")]
-pub use fake_git_repo::FakeBlobReadGate;
+pub use fake_git_repo::{FakeBlobReadGate, FakeBranchListingGate};
 #[cfg(feature = "test-support")]
 use fake_git_repo::{FakeCommitDataEntry, FakeGitRepositoryState};
 #[cfg(feature = "test-support")]
@@ -2778,6 +2778,15 @@ impl FakeFs {
         let gate = FakeBlobReadGate::default();
         self.with_git_state(dot_git, false, |state| {
             state.blob_read_gate = Some(gate.clone());
+        })
+        .unwrap();
+        gate
+    }
+
+    pub fn install_branch_listing_gate_for_repo(&self, dot_git: &Path) -> FakeBranchListingGate {
+        let gate = FakeBranchListingGate::default();
+        self.with_git_state(dot_git, false, |state| {
+            state.branch_listing_gate = Some(gate.clone());
         })
         .unwrap();
         gate

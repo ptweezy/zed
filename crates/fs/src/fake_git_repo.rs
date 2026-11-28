@@ -88,12 +88,14 @@ pub struct FakeGitRepositoryState {
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
+    pub branch_listing_gate: Option<FakeBranchListingGate>,
 }
 
 impl FakeGitRepositoryState {
     pub fn new() -> Self {
         FakeGitRepositoryState {
             blob_read_gate: None,
+            branch_listing_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
@@ -195,6 +197,52 @@ impl FakeBlobReadGate {
         };
         for waiter in waiters {
             waiter.sender.send(()).ok();
+        }
+    }
+}
+
+/// Holds `branches()` calls until released, as a slow branch listing would.
+#[derive(Clone, Default, Debug)]
+pub struct FakeBranchListingGate(Arc<Mutex<BranchListingGateState>>);
+
+#[derive(Default, Debug)]
+struct BranchListingGateState {
+    calls: usize,
+    waiters: Vec<oneshot::Sender<()>>,
+}
+
+impl FakeBranchListingGate {
+    async fn wait(&self) {
+        let receiver = {
+            let mut state = self.0.lock();
+            state.calls += 1;
+            let (sender, receiver) = oneshot::channel();
+            state.waiters.push(sender);
+            receiver
+        };
+        receiver.await.ok();
+    }
+
+    /// The number of `branches()` calls that reached the gate.
+    pub fn calls(&self) -> usize {
+        self.0.lock().calls
+    }
+
+    /// The number of `branches()` calls held at the gate.
+    pub fn waiting(&self) -> usize {
+        let state = self.0.lock();
+        state
+            .waiters
+            .iter()
+            .filter(|waiter| !waiter.is_canceled())
+            .count()
+    }
+
+    /// Lets the held `branches()` calls finish.
+    pub fn release(&self) {
+        let waiters = std::mem::take(&mut self.0.lock().waiters);
+        for waiter in waiters {
+            waiter.send(()).ok();
         }
     }
 }
@@ -691,7 +739,7 @@ impl GitRepository for FakeGitRepository {
     }
 
     fn branches(&self) -> BoxFuture<'_, Result<git::repository::BranchesScanResult>> {
-        self.with_state_async(false, move |state| {
+        let listing = self.with_state_async(false, move |state| {
             let current_branch = &state.current_branch_name;
             let mut branches = state
                 .branches
@@ -715,7 +763,7 @@ impl GitRepository for FakeGitRepository {
             // compute snapshot expects these to be sorted by ref_name
             // because that's what git itself does
             branches.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
-            Ok(git::repository::BranchesScanResult {
+            let listing = git::repository::BranchesScanResult {
                 branches,
                 error: None,
                 remote_default_branch: state
@@ -723,8 +771,19 @@ impl GitRepository for FakeGitRepository {
                     .as_deref()
                     .and_then(|branch| branch.strip_prefix("refs/remotes/"))
                     .map(SharedString::from),
-            })
-        })
+            };
+            Ok((state.branch_listing_gate.clone(), listing))
+        });
+        async move {
+            // `git for-each-ref` reads the refs when it starts, so a held listing reports the
+            // state from before the hold.
+            let (gate, listing) = listing.await?;
+            if let Some(gate) = gate {
+                gate.wait().await;
+            }
+            Ok(listing)
+        }
+        .boxed()
     }
 
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>> {
