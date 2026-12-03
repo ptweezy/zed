@@ -8025,3 +8025,67 @@ impl File for TestFile {
         false
     }
 }
+
+// Temporary benchmark for the runner workflow; not part of the pull request.
+#[gpui::test]
+#[ignore]
+fn bench_sync_many_excerpts(cx: &mut App) {
+    use std::hash::{Hash, Hasher};
+    fn env(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+    let line_count = env("LINES", 20_000);
+    let stride = env("STRIDE", 10);
+    let iterations = env("ITERS", 300);
+    let with_language = std::env::var_os("WITH_LANG").is_some();
+    let text: String = (0..line_count)
+        .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    let buffer = cx.new(|cx| {
+        let buffer = Buffer::local(text, cx);
+        if with_language {
+            buffer.with_language(language::rust_lang(), cx)
+        } else {
+            buffer
+        }
+    });
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            (0..line_count / stride).map(|i| {
+                let row = (i * stride) as u32;
+                Point::new(row, 0)..Point::new(row, 5)
+            }),
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let excerpt_count = multibuffer.read(cx).snapshot(cx).excerpts().count();
+    let edit_row = (line_count / 2 / stride * stride) as u32;
+    let mut times = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(edit_row, 3)..Point::new(edit_row, 3), "x")], None, cx)
+        });
+        let start = std::time::Instant::now();
+        let snapshot = multibuffer.read(cx).snapshot(cx);
+        times.push(start.elapsed());
+        std::hint::black_box(snapshot);
+    }
+    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.text().hash(&mut hasher);
+    snapshot.excerpts().count().hash(&mut hasher);
+    times.sort();
+    println!(
+        "BENCH excerpts={excerpt_count} median_us={:.2} hash={:016x}",
+        times[times.len() / 2].as_secs_f64() * 1e6,
+        hasher.finish(),
+    );
+}
