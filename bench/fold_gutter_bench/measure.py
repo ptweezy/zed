@@ -62,7 +62,7 @@ def main():
     ]
     for top in tops:
         selected = [row for row in rows if row[1] == top]
-        hashes = {row[9] for row in selected}
+        hashes = {row[8] for row in selected}
         if len(hashes) != 1:
             sys.exit(f"top {top}: the variants render different rows: {hashes}")
         def series(variant, index):
