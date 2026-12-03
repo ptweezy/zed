@@ -95,7 +95,7 @@ impl RunnableData {
             .is_some_and(|(cached_version, _)| !version.changed_since(cached_version))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn insert(
         &mut self,
         buffer_id: BufferId,
@@ -1473,5 +1473,50 @@ mod tests {
             ],
             "shell runnable should preserve program args"
         );
+    }
+}
+
+/// Temporary helpers for the run indicator benchmark; not part of the pull request.
+#[cfg(feature = "test-support")]
+impl Editor {
+    pub fn bench_insert_runnable(&mut self, row: BufferRow, column: u32, cx: &App) {
+        let multi_buffer = self.buffer.read(cx);
+        let Some(buffer) = multi_buffer.as_singleton() else {
+            return;
+        };
+        let buffer = buffer.read(cx);
+        let snapshot = multi_buffer.snapshot(cx);
+        let start = buffer.point_to_offset(language::Point::new(row, 0));
+        let end = buffer.point_to_offset(language::Point::new(row + 1, 0));
+        let tasks = RunnableTasks {
+            templates: Vec::new(),
+            offset: snapshot.anchor_before(language::Point::new(row, column)),
+            column,
+            extra_variables: HashMap::default(),
+            context_range: BufferOffset(start)..BufferOffset(end),
+        };
+        self.runnables
+            .insert(buffer.remote_id(), row, buffer.version(), tasks);
+    }
+
+    pub fn bench_run_indicator_rows(
+        &mut self,
+        top: u32,
+        bottom: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<u32> {
+        let snapshot = self.snapshot(window, cx);
+        let start = snapshot
+            .display_point_to_point(DisplayPoint::new(DisplayRow(top), 0), text::Bias::Left);
+        let end = snapshot
+            .display_point_to_point(DisplayPoint::new(DisplayRow(bottom), 0), text::Bias::Right);
+        let mut rows = self
+            .active_run_indicators(start..end, &snapshot, cx)
+            .into_iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>();
+        rows.sort_unstable();
+        rows
     }
 }
