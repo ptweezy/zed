@@ -4,6 +4,10 @@ on:
     branches:
       - bench-tab-bar-scans
   workflow_dispatch:
+    inputs:
+      os:
+        description: Runner labels as a JSON array
+        default: '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15", "windows-latest"]'
 permissions:
   contents: read
 jobs:
@@ -11,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "macos-15", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     env:
