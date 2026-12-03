@@ -4937,25 +4937,4 @@ mod tests {
             });
         });
     }
-
-    #[gpui::test]
-    async fn test_placeholder_check(cx: &mut TestAppContext) {
-        let (_editor, search_bar, cx) = init_test(cx);
-        for _ in 0..3 {
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-            let (query, replacement) = search_bar.update(cx, |search_bar, cx| {
-                let query = search_bar
-                    .query_editor
-                    .update(cx, |editor, cx| editor.placeholder_text(cx));
-                let replacement = search_bar
-                    .replacement_editor
-                    .update(cx, |editor, cx| editor.placeholder_text(cx));
-                (query, replacement)
-            });
-            println!("PLACEHOLDERCHECK query={query:?} replacement={replacement:?}");
-        }
-    }
 }
