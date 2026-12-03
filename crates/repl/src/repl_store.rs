@@ -75,6 +75,12 @@ impl ReplStore {
         this
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_kernel_specifications_for_bench(&mut self, specs: Vec<KernelSpecification>) {
+        self.kernel_specifications = specs;
+        self.kernelspecs_initialized = true;
+    }
+
     pub fn fs(&self) -> &Arc<dyn Fs> {
         &self.fs
     }

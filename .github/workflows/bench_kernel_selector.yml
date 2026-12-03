@@ -1,0 +1,75 @@
+name: Measure kernel selector rendering
+on:
+  push:
+    branches:
+      - bench-kernel-selector
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner labels as a JSON array
+        default: '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]'
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: ./script/linux
+      - name: Install lld
+        # .cargo/config.toml links with lld on aarch64 Linux.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: sudo apt-get install -y lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20 ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build both variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          binaries="$RUNNER_TEMP/binaries"
+          "$python" bench/kernel_selector_bench/set_variant.py before
+          "$python" bench/kernel_selector_bench/build_variant.py "$binaries/before$suffix"
+          "$python" bench/kernel_selector_bench/set_variant.py after
+          "$python" bench/kernel_selector_bench/build_variant.py "$binaries/after$suffix"
+          git checkout -- crates/repl/src/components/kernel_options.rs
+          if cmp -s "$binaries/before$suffix" "$binaries/after$suffix"; then
+            echo "the two binaries are identical" >&2
+            exit 1
+          fi
+          ls -l "$binaries"
+      - name: Measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          "$python" bench/kernel_selector_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 21 \
+            2 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-selector-${{ matrix.os }}
+          path: results.tsv
+          if-no-files-found: ignore

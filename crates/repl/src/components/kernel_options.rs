@@ -484,3 +484,200 @@ where
             .when_some(self.handle, |menu, handle| menu.with_handle(handle))
     }
 }
+
+/// Temporary benchmark for the runner workflow; not part of the pull request.
+///
+/// Draws a window with an editor and a kernel selector, as the quick action bar shows for a
+/// Python file, and times frames after the editor notifies (keystroke, blink) and after a refresh.
+/// Then opens the selector and confirms the highlighted kernel, so both variants can be compared.
+#[cfg(test)]
+mod bench_kernel_selector {
+    use super::*;
+    use crate::kernels::LocalKernelSpecification;
+    use editor::{Editor, EditorMode, MultiBuffer};
+    use gpui::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext, px, size};
+    use jupyter_protocol::JupyterKernelspec;
+    use language::Buffer;
+    use settings::SettingsStore;
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Instant,
+    };
+    use ui::Tooltip;
+
+    /// Holds the selector and an editor, and is drawn as a cached view, as a workspace pane is.
+    struct BenchPane {
+        editor: Entity<Editor>,
+        handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
+        selected: Rc<RefCell<Option<String>>>,
+    }
+
+    impl Render for BenchPane {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let selected = self.selected.clone();
+            v_flex()
+                .size_full()
+                .child(
+                    KernelSelector::new(
+                        Box::new(move |spec, _, _| *selected.borrow_mut() = Some(spec.name().to_string())),
+                        WorktreeId::from_usize(1),
+                        Button::new("kernel-selector", "Python 3"),
+                        Tooltip::text("Select Kernel"),
+                    )
+                    .with_handle(self.handle.clone()),
+                )
+                .child(self.editor.clone())
+        }
+    }
+
+    struct BenchRoot {
+        pane: Entity<BenchPane>,
+        frames: Rc<Cell<usize>>,
+    }
+
+    impl Render for BenchRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.frames.set(self.frames.get() + 1);
+            div().size_full().child(
+                gpui::AnyView::from(self.pane.clone())
+                    .cached(gpui::StyleRefinement::default().v_flex().size_full()),
+            )
+        }
+    }
+
+    fn kernelspec(index: usize) -> KernelSpecification {
+        let (name, language) = match index % 3 {
+            0 => (format!("python3-{index}"), "python"),
+            1 => (format!("ir-{index}"), "R"),
+            _ => (format!("julia-{index}"), "julia"),
+        };
+        KernelSpecification::Jupyter(LocalKernelSpecification {
+            path: format!("/usr/share/jupyter/kernels/{name}").into(),
+            kernelspec: JupyterKernelspec {
+                argv: vec!["python3".into(), "-m".into(), "ipykernel_launcher".into()],
+                display_name: name.clone(),
+                language: language.into(),
+                metadata: None,
+                interrupt_mode: None,
+                env: None,
+            },
+            name,
+        })
+    }
+
+    fn trace(stage: &str) {
+        if std::env::var_os("BENCH_TRACE").is_some() {
+            eprintln!("TRACE {stage}");
+        }
+    }
+
+    fn median_us(mut samples: Vec<std::time::Duration>) -> f64 {
+        samples.sort();
+        samples[samples.len() / 2].as_secs_f64() * 1e6
+    }
+
+    #[gpui::test]
+    async fn bench_kernel_selector(cx: &mut TestAppContext) {
+        let kernels: usize = std::env::var("BENCH_KERNELS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let frames: usize = std::env::var("BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
+        let fs = project::FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            ReplStore::init(fs, cx);
+            ReplStore::global(cx).update(cx, |store, _| {
+                store.set_kernel_specifications_for_bench((0..kernels).map(kernelspec).collect());
+            });
+        });
+        let text = (0..3000)
+            .map(|row| format!("value_{row} = compute({row}) + offset  # row {row}\n"))
+            .collect::<String>();
+        let frames_drawn = Rc::new(Cell::new(0));
+        let window = cx.add_window(|window, cx| {
+            let buffer = cx.new(|cx| Buffer::local(text, cx));
+            let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx));
+            let editor = cx.new(|cx| Editor::new(EditorMode::full(), multibuffer, None, window, cx));
+            let pane = cx.new(|_| BenchPane { editor, handle: PopoverMenuHandle::default(), selected: Rc::default() });
+            BenchRoot { pane, frames: frames_drawn.clone() }
+        });
+        let (editor, handle, selected) = window
+            .read_with(cx, |root, cx| {
+                let pane = root.pane.read(cx);
+                (pane.editor.clone(), pane.handle.clone(), pane.selected.clone())
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        cx.simulate_resize(size(px(1400.), px(1200.)));
+        cx.update(|window, cx| window.focus(&editor.focus_handle(cx), cx));
+        cx.run_until_parked();
+
+        // Each frame runs pending tasks afterwards, as the app does between frames, so frames that
+        // those tasks request are drawn and counted too.
+        let notify_draw = |cx: &mut VisualTestContext| {
+            editor.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        };
+        let refresh_draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            cx.run_until_parked();
+        };
+        trace("setup done");
+        for _ in 0..20 {
+            refresh_draw(cx);
+            notify_draw(cx);
+        }
+        trace("warmup done");
+        let mut notify_times = Vec::with_capacity(frames);
+        let frames_before = frames_drawn.get();
+        for _ in 0..frames {
+            let start = Instant::now();
+            notify_draw(cx);
+            notify_times.push(start.elapsed());
+        }
+        let notify_frames = frames_drawn.get() - frames_before;
+        let mut refresh_times = Vec::with_capacity(frames);
+        let frames_before = frames_drawn.get();
+        for _ in 0..frames {
+            let start = Instant::now();
+            refresh_draw(cx);
+            refresh_times.push(start.elapsed());
+        }
+        let refresh_frames = frames_drawn.get() - frames_before;
+        cx.run_until_parked();
+
+        trace("frames timed");
+
+        cx.update(|window, cx| handle.show(window, cx));
+        cx.run_until_parked();
+        // Popover menus take focus two frames after opening.
+        for _ in 0..3 {
+            refresh_draw(cx);
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+        let deployed = handle.is_deployed();
+        trace("menu shown");
+        cx.dispatch_action(menu::SelectNext);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        trace("confirmed");
+        let state = format!("{deployed}:{:?}:{}", selected.borrow(), handle.is_deployed());
+        let hash = state.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+        println!(
+            "BENCH kernels={kernels} notify_us={:.1} refresh_us={:.1} hash={hash:016x} state={state} frames_per_notify={:.2} frames_per_refresh={:.2}",
+            median_us(notify_times),
+            median_us(refresh_times),
+            notify_frames as f64 / frames as f64,
+            refresh_frames as f64 / frames as f64,
+        );
+    }
+}
