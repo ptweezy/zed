@@ -1374,6 +1374,11 @@ impl InlineAssistant {
         let old_snapshot = codegen.snapshot(cx);
         let old_buffer = codegen.old_buffer(cx);
         let deleted_row_ranges = codegen.diff(cx).deleted_row_ranges.clone();
+        let removed_lines = Some((old_buffer.entity_id(), deleted_row_ranges.clone()));
+        if std::env::var_os("BENCH_BASE").is_none() && decorations.removed_lines == removed_lines {
+            return;
+        }
+        decorations.removed_lines = removed_lines;
 
         editor.update(cx, |editor, cx| {
             let old_blocks = mem::take(&mut decorations.removed_line_block_ids);
@@ -1659,6 +1664,7 @@ impl InlineAssist {
                 prompt_block_id,
                 prompt_editor: prompt_editor.clone(),
                 removed_line_block_ids: Default::default(),
+                removed_lines: None,
                 model_explanation: Some(tool_description_block_id),
                 end_block_id,
             }),
@@ -1763,6 +1769,7 @@ struct InlineAssistDecorations {
     prompt_block_id: CustomBlockId,
     prompt_editor: Entity<PromptEditor<BufferCodegen>>,
     removed_line_block_ids: HashSet<CustomBlockId>,
+    removed_lines: Option<(gpui::EntityId, Vec<(Anchor, std::ops::RangeInclusive<u32>)>)>,
     model_explanation: Option<CustomBlockId>,
     end_block_id: CustomBlockId,
 }
@@ -2231,5 +2238,141 @@ mod tests {
         cx.run_until_parked();
 
         assert!(buffer.upgrade().is_none());
+    }
+
+    #[gpui::test]
+    #[ignore]
+    async fn bench_streaming_rewrite(cx: &mut TestAppContext) {
+        use futures::{StreamExt as _, channel::mpsc};
+        use language_model::{LanguageModelTextStream, TokenUsage, fake_provider::FakeLanguageModelProvider};
+        let env = |name: &str, default: usize| {
+            std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let lines = env("LINES", 200);
+        let stride = env("STRIDE", 10);
+        let chunk_len = env("CHUNK", 4);
+        init_test(cx);
+        cx.update(|cx| {
+            LanguageModelRegistry::test(cx);
+        });
+        let old_text: String = (0..lines)
+            .map(|i| format!("    let value_{i} = compute(value_{i}, {i});\n"))
+            .collect();
+        let new_text: String = (0..lines)
+            .map(|i| {
+                if i % stride == 0 {
+                    format!("    let renamed_{i} = other({i});\n")
+                } else {
+                    format!("    let value_{i} = compute(value_{i}, {i});\n")
+                }
+            })
+            .collect();
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/root"), json!({ "a.rs": old_text.clone() }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.update(|_, cx| {
+            let prompt_builder = Arc::new(PromptBuilder::new(None).unwrap());
+            cx.set_global(InlineAssistant::new(fs.clone(), prompt_builder));
+        });
+        let editor = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from(path!("/root/a.rs")),
+                    OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        editor.update_in(cx, |editor, window, cx| {
+            editor.select_all(&editor::actions::SelectAll, window, cx)
+        });
+        let thread_store = cx.update(|_, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let created = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        cx.update(|_, cx| {
+            let created = created.clone();
+            cx.observe_new::<Editor>(move |_, _, _| {
+                created.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .detach();
+        });
+        let codegen = cx.update(|window, cx| {
+            InlineAssistant::update_global(cx, |assistant, cx| {
+                let assist_id = assistant
+                    .assist(
+                        &editor,
+                        workspace.downgrade(),
+                        project.downgrade(),
+                        thread_store,
+                        None,
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                assistant.assists[&assist_id].codegen.clone()
+            })
+        });
+        let alternative = codegen.read_with(cx, |codegen, _| codegen.active_alternative().clone());
+        let (chunks_tx, chunks_rx) = mpsc::unbounded();
+        let model = FakeLanguageModelProvider::default().model("fake");
+        let _generation = alternative.update(cx, |alternative, cx| {
+            alternative.handle_stream(
+                model,
+                false,
+                std::future::ready(Ok(LanguageModelTextStream {
+                    message_id: None,
+                    stream: chunks_rx.map(Ok).boxed(),
+                    last_token_usage: Arc::new(parking_lot::Mutex::new(TokenUsage::default())),
+                })),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            })
+        };
+        draw(cx);
+        let created_before = created.load(std::sync::atomic::Ordering::Relaxed);
+        let chars: Vec<char> = new_text.chars().collect();
+        let start = std::time::Instant::now();
+        let mut chunks = 0;
+        let mut layout_hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut layout_time = std::time::Duration::ZERO;
+        for chunk in chars.chunks(chunk_len) {
+            chunks_tx.unbounded_send(chunk.iter().collect::<String>()).unwrap();
+            cx.run_until_parked();
+            draw(cx);
+            chunks += 1;
+            let layout_start = std::time::Instant::now();
+            let display_text = editor.update(cx, |editor, cx| editor.display_text(cx));
+            std::hash::Hash::hash(&display_text, &mut layout_hasher);
+            layout_time += layout_start.elapsed();
+        }
+        let elapsed = start.elapsed() - layout_time;
+        let created_during = created.load(std::sync::atomic::Ordering::Relaxed) - created_before;
+        let blocks = codegen.read_with(cx, |codegen, cx| codegen.diff(cx).deleted_row_ranges.len());
+        let text = editor.read_with(cx, |editor, cx| editor.buffer().read(cx).snapshot(cx).text());
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&text, &mut hasher);
+        println!(
+            "BENCH variant={} lines={lines} stride={stride} chunk={chunk_len} chunks={chunks} deleted_blocks={blocks} editors_created={created_during} total_ms={:.1} per_chunk_us={:.1} hash={:x} layout_hash={:x}",
+            if std::env::var_os("BENCH_BASE").is_some() { "base" } else { "fix" },
+            elapsed.as_secs_f64() * 1e3,
+            elapsed.as_secs_f64() * 1e6 / chunks as f64,
+            std::hash::Hasher::finish(&hasher),
+            std::hash::Hasher::finish(&layout_hasher),
+        );
+        drop(chunks_tx);
     }
 }

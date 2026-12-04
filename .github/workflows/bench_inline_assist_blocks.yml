@@ -1,0 +1,56 @@
+name: Measure inline assist deleted-line blocks
+on:
+  push:
+    branches:
+      - bench-inline-assist-blocks
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner labels as a JSON array
+        default: '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]'
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: ./script/linux
+      - name: Install lld
+        # .cargo/config.toml links with lld on aarch64 Linux.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: sudo apt-get install -y lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20 ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build and measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          "$python" bench/inline_blocks_bench/measure.py "$GITHUB_STEP_SUMMARY" 11
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inline-assist-blocks-${{ matrix.os }}
+          path: results.tsv
+          if-no-files-found: ignore
