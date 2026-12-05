@@ -5208,6 +5208,284 @@ mod tests {
         assert_eq!(clipboard_text.as_deref(), Some("original"));
     }
 
+    mod selection_bench {
+        use super::*;
+        use std::time::Instant;
+
+        fn env(name: &str, default: usize) -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        }
+
+        fn line(index: usize) -> String {
+            match index % 4 {
+                0 => format!(
+                    "   Compiling crate_{index} v0.{}.{} (/home/user/project/crates/crate_{index})",
+                    index % 17,
+                    index % 5
+                ),
+                1 => format!("warning: unused variable: `value_{index}`"),
+                2 => format!(
+                    "  --> crates/terminal/src/terminal.rs:{index}:{}",
+                    index % 80
+                ),
+                _ => format!(
+                    "{index:>6} | let value_{index} = compute(input_{index}, &mut state)?; // note {index}"
+                ),
+            }
+        }
+
+        fn report(label: &str, samples: &mut [Duration]) {
+            samples.sort();
+            let micros = |duration: Duration| duration.as_secs_f64() * 1e6;
+            let mean =
+                samples.iter().map(|sample| micros(*sample)).sum::<f64>() / samples.len() as f64;
+            println!(
+                "BENCH {label}: n={} min={:.1} median={:.1} mean={:.1} p95={:.1} max={:.1} us",
+                samples.len(),
+                micros(samples[0]),
+                micros(samples[samples.len() / 2]),
+                mean,
+                micros(samples[samples.len() * 95 / 100]),
+                micros(samples[samples.len() - 1]),
+            );
+        }
+
+        fn new_terminal(
+            cx: &mut TestAppContext,
+            history: usize,
+            columns: usize,
+            lines: usize,
+        ) -> (Entity<Terminal>, &mut VisualTestContext) {
+            cx.update(|cx| {
+                let settings_store = settings::SettingsStore::test(cx);
+                cx.set_global(settings_store);
+            });
+            cx.executor().allow_parking();
+            let terminal_bounds = TerminalBounds::new(
+                px(17.),
+                px(8.),
+                bounds(
+                    point(px(0.), px(0.)),
+                    size(px(8. * columns as f32), px(17. * lines as f32)),
+                ),
+            );
+            let window = cx.add_empty_window();
+            let builder = window.update(|window, cx| {
+                TerminalBuilder::new_display_only_with_bounds(
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    Some(history),
+                    window.window_handle().window_id().as_u64(),
+                    cx.background_executor(),
+                    PathStyle::local(),
+                    terminal_bounds,
+                )
+            });
+            let terminal = window.new(|cx| builder.subscribe(cx));
+            (terminal, window)
+        }
+
+        fn fill(terminal: &Entity<Terminal>, cx: &mut VisualTestContext, line_count: usize) {
+            let mut output = String::new();
+            for index in 0..line_count {
+                output.push_str(&line(index));
+                output.push('\n');
+            }
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(output.as_bytes(), cx)
+            });
+        }
+
+        fn timed_sync(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) -> Duration {
+            cx.update_window_entity(terminal, |terminal, window, cx| {
+                let start = Instant::now();
+                terminal.sync(MouseInputMode::ReportToTerminal, window, cx);
+                start.elapsed()
+            })
+        }
+
+        fn has_selection(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) -> bool {
+            terminal.read_with(cx, |terminal, _| {
+                terminal
+                    .term
+                    .lock_unfair()
+                    .renderable_content()
+                    .selection
+                    .is_some()
+            })
+        }
+
+        #[gpui::test]
+        #[ignore]
+        async fn bench_sync_with_selection(cx: &mut TestAppContext) {
+            let history = env("BENCH_HISTORY", 10_000);
+            let iterations = env("BENCH_ITERS", 300);
+            let columns = env("BENCH_COLUMNS", 120);
+            let lines = env("BENCH_LINES", 40);
+            let (terminal, cx) = new_terminal(cx, history, columns, lines);
+            fill(&terminal, cx, history + lines);
+            for _ in 0..20 {
+                timed_sync(&terminal, cx);
+            }
+            let (total_lines, viewport_lines) = terminal.read_with(cx, |terminal, _| {
+                (terminal.total_lines(), terminal.viewport_lines())
+            });
+            println!(
+                "BENCH config: history={history} columns={columns} lines={lines} total_lines={total_lines} viewport_lines={viewport_lines} iterations={iterations}"
+            );
+
+            let mut samples = (0..iterations)
+                .map(|_| timed_sync(&terminal, cx))
+                .collect::<Vec<_>>();
+            report("sync, no selection", &mut samples);
+
+            terminal.update(cx, |terminal, _| {
+                terminal.events.push_back(InternalEvent::SetSelection(Some(
+                    Selection::simple_range(Range::new(
+                        Point::new(0, 0),
+                        Point::new(lines as i32 - 1, columns - 1),
+                    )),
+                )));
+            });
+            timed_sync(&terminal, cx);
+            assert!(has_selection(&terminal, cx));
+            let mut samples = (0..iterations)
+                .map(|_| timed_sync(&terminal, cx))
+                .collect::<Vec<_>>();
+            report("sync, one screen selected", &mut samples);
+
+            terminal.update(cx, |terminal, _| terminal.select_all());
+            let first = timed_sync(&terminal, cx);
+            println!(
+                "BENCH sync that applies Select All: {:.1} us",
+                first.as_secs_f64() * 1e6
+            );
+            assert!(has_selection(&terminal, cx));
+            let mut samples = (0..iterations)
+                .map(|_| timed_sync(&terminal, cx))
+                .collect::<Vec<_>>();
+            report("sync, Select All", &mut samples);
+
+            let mut text_bytes = 0;
+            let mut samples = (0..iterations.min(50))
+                .map(|_| {
+                    terminal.read_with(cx, |terminal, _| {
+                        let term = terminal.term.lock_unfair();
+                        let start = Instant::now();
+                        let text = selection_text(&term);
+                        let elapsed = start.elapsed();
+                        text_bytes = text.map_or(0, |text| text.len());
+                        elapsed
+                    })
+                })
+                .collect::<Vec<_>>();
+            report("selection text built once (Select All)", &mut samples);
+            println!("BENCH Select All text: {text_bytes} bytes");
+
+            let mut samples = (0..iterations)
+                .map(|index| {
+                    terminal.update(cx, |terminal, _| {
+                        if index % 2 == 0 {
+                            terminal.scroll_line_up()
+                        } else {
+                            terminal.scroll_line_down()
+                        }
+                    });
+                    timed_sync(&terminal, cx)
+                })
+                .collect::<Vec<_>>();
+            report("scroll one line + sync, Select All", &mut samples);
+
+            let mut samples = Vec::new();
+            let mut survived = None;
+            for index in 0..(2 * history + 4 * lines) {
+                let output = format!("{}\n", line(index));
+                terminal.update(cx, |terminal, cx| {
+                    terminal.write_output(output.as_bytes(), cx)
+                });
+                if index < iterations {
+                    samples.push(timed_sync(&terminal, cx));
+                }
+                if !has_selection(&terminal, cx) {
+                    survived = Some(index + 1);
+                    break;
+                }
+            }
+            report("one new output line + sync, Select All", &mut samples);
+            println!("BENCH Select All gone after {survived:?} new output lines");
+
+            terminal.update(cx, |terminal, _| {
+                terminal.events.push_back(InternalEvent::SetSelection(None));
+            });
+            timed_sync(&terminal, cx);
+            let mut samples = (0..iterations)
+                .map(|_| {
+                    let output = format!("{}\n", line(7));
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.write_output(output.as_bytes(), cx)
+                    });
+                    timed_sync(&terminal, cx)
+                })
+                .collect::<Vec<_>>();
+            report("one new output line + sync, no selection", &mut samples);
+        }
+
+        #[gpui::test]
+        #[ignore]
+        async fn selection_survival(cx: &mut TestAppContext) {
+            let history = env("BENCH_HISTORY", 10_000);
+            let columns = 120;
+            let lines = 40;
+            let cases: &[(&str, usize, &str, usize)] = &[
+                ("plain lines, full scrollback", history + lines, "LINE\n", 3 * history),
+                ("plain lines, 2,000 lines of scrollback used", 2_000, "LINE\n", 3 * history),
+                ("plain lines, 20 lines on screen", 20, "LINE\n", 3 * history),
+                (
+                    "progress line rewritten in place (\\r ESC[K)",
+                    history + lines,
+                    "\r\x1b[K    Building [=====>    ] 12/400: LINE",
+                    1_000,
+                ),
+                (
+                    "progress line above output (cargo style)",
+                    history + lines,
+                    "\r\x1b[KLINE\n    Building [=====>    ] 12/400",
+                    3 * history,
+                ),
+                ("clear screen (ESC[H ESC[2J)", history + lines, "\x1b[H\x1b[2J", 3),
+                ("clear scrollback (ESC[3J)", history + lines, "\x1b[3J", 3),
+                ("erase below cursor (ESC[J)", history + lines, "\x1b[J", 3),
+                ("erase current line (ESC[2K)", history + lines, "\x1b[2K", 3),
+                ("enter alternate screen (ESC[?1049h)", history + lines, "\x1b[?1049h", 3),
+            ];
+            for (label, fill_lines, pattern, limit) in cases {
+                let (terminal, cx) = new_terminal(cx, history, columns, lines);
+                fill(&terminal, cx, *fill_lines);
+                terminal.update(cx, |terminal, _| terminal.select_all());
+                timed_sync(&terminal, cx);
+                assert!(has_selection(&terminal, cx));
+                let mut survived = None;
+                for index in 0..*limit {
+                    let output = pattern.replace("LINE", &line(index));
+                    terminal.update(cx, |terminal, cx| {
+                        terminal.write_output(output.as_bytes(), cx)
+                    });
+                    if !has_selection(&terminal, cx) {
+                        survived = Some(index + 1);
+                        break;
+                    }
+                }
+                match survived {
+                    Some(count) => println!("SURVIVAL {label}: gone after {count} writes"),
+                    None => println!("SURVIVAL {label}: still selected after {limit} writes"),
+                }
+            }
+        }
+    }
+
     mod hyperlinks {
         use super::{
             init_terminal_test, init_terminal_test_with_window, left_mouse_down_at,
