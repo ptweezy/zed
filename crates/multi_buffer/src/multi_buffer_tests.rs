@@ -8025,3 +8025,67 @@ impl File for TestFile {
         false
     }
 }
+
+#[gpui::test]
+#[ignore]
+fn bench_sync_many_edited_excerpts(cx: &mut App) {
+    use std::hash::{Hash, Hasher};
+    fn env(name: &str, default: usize) -> usize {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+    let excerpt_count = env("EXCERPTS", 1000);
+    let stride = env("STRIDE", 10);
+    let iterations = env("ITERS", 30);
+    let edit_every = env("EDIT_EVERY", 1);
+    let line_count = excerpt_count * stride;
+    let text: String = (0..line_count)
+        .map(|i| format!("fn f{i}() {{ let x = {i}; }}\n"))
+        .collect();
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
+        multibuffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            (0..excerpt_count).map(|i| {
+                let row = (i * stride) as u32;
+                Point::new(row, 0)..Point::new(row, 5)
+            }),
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let actual_excerpts = multibuffer.read(cx).snapshot(cx).excerpts().count();
+    let mut times = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit(
+                (0..excerpt_count).step_by(edit_every).map(|i| {
+                    let row = (i * stride) as u32;
+                    (Point::new(row, 3)..Point::new(row, 3), "x")
+                }),
+                None,
+                cx,
+            )
+        });
+        let start = std::time::Instant::now();
+        let snapshot = multibuffer.read(cx).snapshot(cx);
+        times.push(start.elapsed());
+        std::hint::black_box(snapshot);
+    }
+    let snapshot = multibuffer.read(cx).snapshot(cx);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    snapshot.text().hash(&mut hasher);
+    snapshot.excerpts().count().hash(&mut hasher);
+    times.sort();
+    println!(
+        "BENCH excerpts={actual_excerpts} edits_per_sync={} median_us={:.1} hash={:016x}",
+        excerpt_count.div_ceil(edit_every),
+        times[times.len() / 2].as_secs_f64() * 1e6,
+        hasher.finish(),
+    );
+}
