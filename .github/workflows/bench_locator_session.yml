@@ -1,0 +1,60 @@
+name: Measure sessions on macOS
+on:
+  push:
+    branches:
+      - bench-locator-session-macos
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Describe the machine
+        run: |
+          uname -a
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - name: Build both variants
+        run: |
+          set -euo pipefail
+          binaries="$RUNNER_TEMP/binaries"
+          mkdir -p "$binaries"
+          for variant in before after; do
+            python3 bench/locator_bench/set_variant.py $variant
+            cargo build --release --manifest-path bench/locator_bench/text_bench/Cargo.toml
+            cp bench/locator_bench/text_bench/target/release/text_bench "$binaries/$variant-text"
+          done
+          git checkout -- crates/text/src/locator.rs
+          if cmp -s "$binaries/before-text" "$binaries/after-text"; then
+            echo "the two binaries are identical" >&2
+            exit 1
+          fi
+          ls -l "$binaries"
+      - name: Measure
+        run: |
+          set -euo pipefail
+          python3 bench/locator_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 7 \
+            text:session:20000 text:session:50000 text:session:100000 text:session:200000 text:backspace:4000
+          mv results.tsv results-default.tsv
+      - name: Measure without the nano allocator
+        env:
+          MallocNanoZone: "0"
+        run: |
+          set -euo pipefail
+          python3 bench/locator_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 7 \
+            text:session:20000 text:session:50000 text:session:100000 text:session:200000 text:backspace:4000
+          mv results.tsv results-nano-off.tsv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: locator-session-${{ matrix.os }}
+          path: results-*.tsv
+          if-no-files-found: ignore
