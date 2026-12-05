@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, mem, ops::Range, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use clock::Global;
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, hash_map::Entry};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Entity, Focusable as _,
     MouseButton, Task, Window,
@@ -255,9 +255,15 @@ impl Editor {
                 };
                 cx.background_spawn({
                     async move {
-                        multi_buffer_snapshot
+                        let bench_start = std::time::Instant::now();
+                        let ranges: Vec<_> = multi_buffer_snapshot
                             .runnable_ranges(multi_buffer_query_range)
-                            .collect()
+                            .collect();
+                        BENCH_RANGES_NANOS.store(
+                            bench_start.elapsed().as_nanos() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        ranges
                     }
                 })
                 .await
@@ -313,14 +319,31 @@ impl Editor {
                 return;
             };
 
-            let rows = Self::runnable_rows(
-                project,
-                multi_buffer_snapshot.clone(),
-                prefer_lsp && !lsp_tasks_by_rows.is_empty(),
-                new_rows,
-                cx.clone(),
-            )
+            let bench_runnables = new_rows.len();
+            let bench_start = std::time::Instant::now();
+            let rows = if std::env::var_os("BENCH_BASE").is_some() {
+                Self::runnable_rows_base(
+                    project,
+                    multi_buffer_snapshot.clone(),
+                    prefer_lsp && !lsp_tasks_by_rows.is_empty(),
+                    new_rows,
+                    cx.clone(),
+                )
+            } else {
+                Self::runnable_rows(
+                    project,
+                    multi_buffer_snapshot.clone(),
+                    prefer_lsp && !lsp_tasks_by_rows.is_empty(),
+                    new_rows,
+                    cx.clone(),
+                )
+            }
             .await;
+            BENCH_ROWS_NANOS.store(
+                bench_start.elapsed().as_nanos() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            BENCH_RUNNABLES.store(bench_runnables as u64, std::sync::atomic::Ordering::Relaxed);
             editor
                 .update(cx, |editor, cx| {
                     for buffer_id in std::mem::take(&mut editor.runnables.invalidate_buffer_data) {
@@ -735,14 +758,21 @@ impl Editor {
     ) -> Task<Vec<((BufferId, BufferRow), RunnableTasks)>> {
         cx.spawn(async move |cx| {
             let mut runnable_rows = Vec::with_capacity(runnable_ranges.len());
-            for (run_range, mut runnable) in runnable_ranges {
-                let Some(tasks) = cx
-                    .update(|_, cx| Self::templates_with_tags(&project, &mut runnable.runnable, cx))
-                    .ok()
-                else {
-                    continue;
+            let mut listed_tasks = HashMap::default();
+            for (run_range, runnable) in runnable_ranges {
+                let key = (runnable.buffer_id, runnable.runnable.language.id());
+                let listed_tasks = match listed_tasks.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Ok(tasks) =
+                            cx.update(|_, cx| Self::list_tasks(&project, &runnable.runnable, cx))
+                        else {
+                            continue;
+                        };
+                        entry.insert(tasks.await)
+                    }
                 };
-                let mut tasks = tasks.await;
+                let mut tasks = Self::templates_with_tags(listed_tasks, &runnable.runnable.tags);
 
                 if prefer_lsp {
                     tasks.retain(|(task_kind, _)| {
@@ -778,9 +808,9 @@ impl Editor {
         })
     }
 
-    fn templates_with_tags(
+    fn list_tasks(
         project: &Entity<Project>,
-        runnable: &mut Runnable,
+        runnable: &Runnable,
         cx: &mut App,
     ) -> Task<Vec<(TaskSourceKind, TaskTemplate)>> {
         let (inventory, worktree_id, buffer) = project.read_with(cx, |project, cx| {
@@ -796,44 +826,43 @@ impl Editor {
                 buffer,
             )
         });
-
-        let tags = mem::take(&mut runnable.tags);
-        let language = runnable.language.clone();
-        cx.spawn(async move |cx| {
-            let mut templates_with_tags = Vec::new();
-            if let Some(inventory) = inventory {
-                for RunnableTag(tag) in tags {
-                    let new_tasks = inventory.update(cx, |inventory, cx| {
-                        inventory.list_tasks(
-                            buffer.clone(),
-                            Some(language.clone()),
-                            worktree_id,
-                            cx,
-                        )
-                    });
-                    templates_with_tags.extend(new_tasks.await.into_iter().filter(
-                        move |(_, template)| {
-                            template.tags.iter().any(|source_tag| source_tag == &tag)
-                        },
-                    ));
-                }
-            }
-            templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
-
-            if let Some((leading_tag_source, _)) = templates_with_tags.first() {
-                // Strongest source wins; if we have worktree tag binding, prefer that to
-                // global and language bindings;
-                // if we have a global binding, prefer that to language binding.
-                let first_mismatch = templates_with_tags
-                    .iter()
-                    .position(|(tag_source, _)| tag_source != leading_tag_source);
-                if let Some(index) = first_mismatch {
-                    templates_with_tags.truncate(index);
-                }
-            }
-
-            templates_with_tags
+        let Some(inventory) = inventory else {
+            return Task::ready(Vec::new());
+        };
+        let language = Some(runnable.language.clone());
+        inventory.update(cx, |inventory, cx| {
+            inventory.list_tasks(buffer, language, worktree_id, cx)
         })
+    }
+
+    fn templates_with_tags(
+        listed_tasks: &[(TaskSourceKind, TaskTemplate)],
+        tags: &[RunnableTag],
+    ) -> Vec<(TaskSourceKind, TaskTemplate)> {
+        let mut templates_with_tags = tags
+            .iter()
+            .flat_map(|RunnableTag(tag)| {
+                listed_tasks.iter().filter(move |(_, template)| {
+                    template.tags.iter().any(|source_tag| source_tag == tag)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
+
+        if let Some((leading_tag_source, _)) = templates_with_tags.first() {
+            // Strongest source wins; if we have worktree tag binding, prefer that to
+            // global and language bindings;
+            // if we have a global binding, prefer that to language binding.
+            let first_mismatch = templates_with_tags
+                .iter()
+                .position(|(tag_source, _)| tag_source != leading_tag_source);
+            if let Some(index) = first_mismatch {
+                templates_with_tags.truncate(index);
+            }
+        }
+
+        templates_with_tags
     }
 
     fn find_closest_task(
@@ -1485,5 +1514,139 @@ mod tests {
             ],
             "shell runnable should preserve program args"
         );
+    }
+}
+
+/// Temporary helpers for the runnable task listing benchmark; not part of the pull request.
+pub static BENCH_ROWS_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BENCH_RANGES_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static BENCH_RUNNABLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Editor {
+    /// Rows with runnables, and a description of every stored row for comparing variants.
+    pub fn bench_runnables_state(&self) -> (usize, String) {
+        let mut rows = Vec::new();
+        for (buffer_id, (_, tasks)) in &self.runnables.runnables {
+            for (row, tasks) in tasks {
+                let mut variables = tasks.extra_variables.iter().collect::<Vec<_>>();
+                variables.sort();
+                rows.push(format!(
+                    "{buffer_id:?} {row} {} {:?} {variables:?} {:?}\n",
+                    tasks.column, tasks.context_range, tasks.templates
+                ));
+            }
+        }
+        rows.sort();
+        (rows.len(), rows.concat())
+    }
+
+    fn runnable_rows_base(
+        project: Entity<Project>,
+        snapshot: MultiBufferSnapshot,
+        prefer_lsp: bool,
+        runnable_ranges: Vec<(Range<Anchor>, language::RunnableRange)>,
+        cx: AsyncWindowContext,
+    ) -> Task<Vec<((BufferId, BufferRow), RunnableTasks)>> {
+        cx.spawn(async move |cx| {
+            let mut runnable_rows = Vec::with_capacity(runnable_ranges.len());
+            for (run_range, mut runnable) in runnable_ranges {
+                let Some(tasks) = cx
+                    .update(|_, cx| Self::templates_with_tags_base(&project, &mut runnable.runnable, cx))
+                    .ok()
+                else {
+                    continue;
+                };
+                let mut tasks = tasks.await;
+
+                if prefer_lsp {
+                    tasks.retain(|(task_kind, _)| {
+                        !matches!(task_kind, TaskSourceKind::Language { .. })
+                    });
+                }
+                if tasks.is_empty() {
+                    continue;
+                }
+
+                let point = run_range.start.to_point(&snapshot);
+                let Some(row) = snapshot
+                    .buffer_line_for_row(MultiBufferRow(point.row))
+                    .map(|(_, range)| range.start.row)
+                else {
+                    continue;
+                };
+
+                let context_range =
+                    BufferOffset(runnable.full_range.start)..BufferOffset(runnable.full_range.end);
+                runnable_rows.push((
+                    (runnable.buffer_id, row),
+                    RunnableTasks {
+                        templates: tasks,
+                        offset: run_range.start,
+                        context_range,
+                        column: point.column,
+                        extra_variables: runnable.extra_captures,
+                    },
+                ));
+            }
+            runnable_rows
+        })
+    }
+
+    fn templates_with_tags_base(
+        project: &Entity<Project>,
+        runnable: &mut Runnable,
+        cx: &mut App,
+    ) -> Task<Vec<(TaskSourceKind, TaskTemplate)>> {
+        let (inventory, worktree_id, buffer) = project.read_with(cx, |project, cx| {
+            let buffer = project.buffer_for_id(runnable.buffer, cx);
+            let worktree_id = buffer
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).file())
+                .map(|file| file.worktree_id(cx));
+
+            (
+                project.task_store().read(cx).task_inventory().cloned(),
+                worktree_id,
+                buffer,
+            )
+        });
+
+        let tags = std::mem::take(&mut runnable.tags);
+        let language = runnable.language.clone();
+        cx.spawn(async move |cx| {
+            let mut templates_with_tags = Vec::new();
+            if let Some(inventory) = inventory {
+                for RunnableTag(tag) in tags {
+                    let new_tasks = inventory.update(cx, |inventory, cx| {
+                        inventory.list_tasks(
+                            buffer.clone(),
+                            Some(language.clone()),
+                            worktree_id,
+                            cx,
+                        )
+                    });
+                    templates_with_tags.extend(new_tasks.await.into_iter().filter(
+                        move |(_, template)| {
+                            template.tags.iter().any(|source_tag| source_tag == &tag)
+                        },
+                    ));
+                }
+            }
+            templates_with_tags.sort_by_key(|(kind, _)| kind.to_owned());
+
+            if let Some((leading_tag_source, _)) = templates_with_tags.first() {
+                // Strongest source wins; if we have worktree tag binding, prefer that to
+                // global and language bindings;
+                // if we have a global binding, prefer that to language binding.
+                let first_mismatch = templates_with_tags
+                    .iter()
+                    .position(|(tag_source, _)| tag_source != leading_tag_source);
+                if let Some(index) = first_mismatch {
+                    templates_with_tags.truncate(index);
+                }
+            }
+
+            templates_with_tags
+        })
     }
 }

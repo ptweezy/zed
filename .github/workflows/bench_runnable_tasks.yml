@@ -1,0 +1,71 @@
+name: Measure runnable task listing
+on:
+  push:
+    branches:
+      - bench-runnable-task-listing
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner labels as a JSON array
+        default: '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]'
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: ./script/linux
+      - name: Install lld
+        # .cargo/config.toml links with lld on aarch64 Linux.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: sudo apt-get install -y lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20 ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          "$python" bench/runnable_tasks_bench/build.py "$RUNNER_TEMP/binaries/bench$suffix"
+          ls -l "$RUNNER_TEMP/binaries"
+      - name: Measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          script="$PWD/bench/runnable_tasks_bench/measure.py"
+          mkdir -p results/rust results/typescript
+          (cd results/rust && "$python" "$script" "$RUNNER_TEMP/binaries/bench$suffix" "$GITHUB_STEP_SUMMARY" 11 10 50 200 all tagged)
+          (cd results/typescript && "$python" "$script" "$RUNNER_TEMP/binaries/bench$suffix" "$GITHUB_STEP_SUMMARY" 7 ts:50 ts:200)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runnable-tasks-${{ matrix.os }}
+          path: results
+          if-no-files-found: ignore

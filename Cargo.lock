@@ -5560,6 +5560,7 @@ dependencies = [
  "linkify",
  "log",
  "lsp",
+ "managed_resources",
  "markdown",
  "menu",
  "multi_buffer",

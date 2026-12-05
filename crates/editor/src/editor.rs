@@ -42,6 +42,7 @@ mod mouse_context_menu;
 pub mod movement;
 mod persistence;
 mod runnables;
+pub use runnables::{BENCH_RANGES_NANOS, BENCH_ROWS_NANOS, BENCH_RUNNABLES};
 mod rust_analyzer_ext;
 pub mod scroll;
 mod selections_collection;
