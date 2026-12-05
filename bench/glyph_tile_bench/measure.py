@@ -4,7 +4,7 @@
 usage: measure.py <binaries-dir> <summary-file> <rounds>
 
 <binaries-dir> holds before/ and after/, each with the realistic_ui and editor_render benchmark
-binaries. Writes every run to results.tsv and appends a Markdown table of medians of Criterion's
+binaries (cases whose binary is missing are skipped). Writes every run to results.tsv and appends a Markdown table of medians of Criterion's
 point estimates to the summary file. A case that fails is reported and skipped.
 """
 
@@ -55,13 +55,17 @@ def main():
     suffix = ".exe" if os.name == "nt" else ""
     workdir = os.path.abspath("work")
     os.makedirs(workdir, exist_ok=True)
-    times = {case: {variant: [] for variant in VARIANTS} for _, case in CASES}
+    cases = [
+        (name, case) for name, case in CASES
+        if os.path.exists(os.path.join(binaries_dir, "before", name + suffix))
+    ]
+    times = {case: {variant: [] for variant in VARIANTS} for _, case in cases}
     failed = {}
     with open("results.tsv", "w", encoding="utf-8") as results:
         results.write("round\tcase\tvariant\tmicros\n")
         for round_index in range(rounds):
             order = VARIANTS if round_index % 2 == 0 else VARIANTS[::-1]
-            for binary_name, case in CASES:
+            for binary_name, case in cases:
                 if case in failed:
                     continue
                 for variant in order:
@@ -82,7 +86,7 @@ def main():
         "| Case | Before (us) | After (us) | Change | After faster |",
         "|---|---|---|---|---|",
     ]
-    for _, case in CASES:
+    for _, case in cases:
         if case in failed:
             summary.append(f"| {case} | failed | | | |")
             continue

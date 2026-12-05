@@ -17,7 +17,10 @@ def main():
     destination = sys.argv[1]
     os.makedirs(destination, exist_ok=True)
     suffix = ".exe" if os.name == "nt" else ""
+    selected = os.environ.get("BENCHES", "realistic_ui,editor_render").split(",")
     for name, arguments in BUILDS:
+        if name not in selected:
+            continue
         command = ["cargo", "bench", "--locked", "--profile", "release-fast", "--no-run",
                    "--message-format=json-render-diagnostics", *arguments]
         process = subprocess.run(command, stdout=subprocess.PIPE, text=True, check=True)
