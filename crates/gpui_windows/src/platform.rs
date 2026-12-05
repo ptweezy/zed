@@ -191,7 +191,7 @@ impl WindowsPlatform {
         }
         // A platform that can become windowed needs the real text system from the start: the app
         // keeps the one it's created with.
-        let text_system: Arc<dyn PlatformTextSystem> = if !headless {
+        let text_system: Arc<dyn PlatformTextSystem> = if true {
             Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
         } else {
             Arc::new(gpui::NoopTextSystem::new())

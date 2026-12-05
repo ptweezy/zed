@@ -1,8 +1,8 @@
-name: Measure glyph tile lookups
+name: Measure glyph tile lookups on Windows with DirectWrite
 on:
   push:
     branches:
-      - bench-glyph-tile-cache
+      - bench-glyph-tile-cache-windows
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,11 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
     env:
       CARGO_INCREMENTAL: "0"
+      BENCHES: realistic_ui
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux dependencies
@@ -49,7 +50,7 @@ jobs:
           "$python" bench/glyph_tile_bench/build_variant.py "$binaries/before"
           "$python" bench/glyph_tile_bench/set_variant.py after
           "$python" bench/glyph_tile_bench/build_variant.py "$binaries/after"
-          for name in realistic_ui editor_render; do
+          for name in realistic_ui; do
             if cmp -s "$binaries/before/$name$suffix" "$binaries/after/$name$suffix"; then
               echo "the two $name binaries are identical" >&2
               exit 1
