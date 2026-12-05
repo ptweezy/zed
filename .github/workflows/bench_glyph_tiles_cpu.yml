@@ -1,8 +1,8 @@
-name: Measure glyph tile lookups on Windows with DirectWrite
+name: Measure glyph tile lookups without a renderer
 on:
   push:
     branches:
-      - bench-glyph-tile-cache-windows
+      - bench-glyph-tile-cache-cpu
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 330
     env:
@@ -63,6 +63,22 @@ jobs:
           set -euo pipefail
           python=$(command -v python3 || command -v python)
           "$python" bench/glyph_tile_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 7
+      - name: Count foreground instructions
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        shell: bash
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=1
+          binaries="$RUNNER_TEMP/binaries"
+          for round in 1 2 3; do
+            for variant in before after; do
+              for case in full-refresh typing cursor-blink font-zoom; do
+                echo "INSTR round=$round variant=$variant case=$case"
+                BENCH_MEASUREMENT=foreground-instructions "$binaries/$variant/realistic_ui" \
+                  --bench "^RealisticUi/frame/$case\$" --warm-up-time 1 --measurement-time 3 --noplot 2>&1 \
+                  | grep -E 'time:|instructions|wall time|rror|panicked' || true
+              done
+            done
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:
