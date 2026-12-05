@@ -1,0 +1,13 @@
+[package]
+name = "text_bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+text = { path = "../../../crates/text" }
+
+[profile.release]
+debug = false
+
+[workspace]
