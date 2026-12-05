@@ -1,0 +1,82 @@
+name: Measure Rust runnable query
+on:
+  push:
+    branches:
+      - bench-rust-doc-test-runnables
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner labels as a JSON array
+        default: '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "macos-15"]'
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os || '["ubuntu-latest", "ubuntu-24.04-arm", "windows-latest", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+      PYTHONUTF8: "1"
+    steps:
+      - name: Keep LF line endings
+        # The measured files and query files should be the same bytes on every runner.
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: ./script/linux
+      - name: Install lld
+        # .cargo/config.toml links with lld on aarch64 Linux.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: sudo apt-get install -y lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20 ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          "$python" bench/runnable_query_bench/build.py "$RUNNER_TEMP/binaries/bench$suffix"
+          ls -l "$RUNNER_TEMP/binaries"
+      - name: Measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          mkdir -p results
+          "$python" bench/runnable_query_bench/measure.py "$RUNNER_TEMP/binaries/bench$suffix" "$GITHUB_STEP_SUMMARY" 7 \
+            editor_tests.rs=crates/editor/src/editor_tests.rs \
+            editor_tests.rs-first-426KB=crates/editor/src/editor_tests.rs:426000 \
+            workspace.rs=crates/workspace/src/workspace.rs \
+            git_store.rs=crates/project/src/git_store.rs \
+            editor.rs=crates/editor/src/editor.rs \
+            project_panel.rs=crates/project_panel/src/project_panel.rs \
+            multi_buffer.rs=crates/multi_buffer/src/multi_buffer.rs \
+            language/buffer.rs=crates/language/src/buffer.rs
+          mv results.tsv corpus-base.txt corpus-head.txt results/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runnable-query-${{ matrix.os }}
+          path: results
+          if-no-files-found: ignore
