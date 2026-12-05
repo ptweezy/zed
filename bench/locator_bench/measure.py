@@ -3,7 +3,8 @@
 
 usage: measure.py <binaries-dir> <summary-file> <rounds> <workload> ...
 
-A workload is `editor:<lines>` (Join Lines over every line of a buffer, through the editor) or
+A workload is `editor:<lines>` (Join Lines over every line of a buffer, through the editor),
+`editor:backspace:<presses>`, `editor:move_line_up:<presses>` or
 `text:<pattern>:<edits>` (edits applied to a `text::Buffer`, see text_bench). Writes every run to
 results.tsv and appends a Markdown table of medians to the summary file. Exits with an error if the
 variants leave different text.
@@ -26,7 +27,8 @@ def run(binaries_dir, variant, workload):
     binary = os.path.join(binaries_dir, f"{variant}-{kind}{suffix}")
     env = dict(os.environ)
     if kind == "editor":
-        env["BENCH_LINES"] = rest
+        action, _, count = rest.rpartition(":")
+        env["BENCH_ACTION"], env["BENCH_LINES"] = action or "join", count
         command = [binary, "--exact", "bench_bottom_up_edits", "--nocapture", "--test-threads=1"]
     else:
         pattern, _, edits = rest.partition(":")

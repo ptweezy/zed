@@ -1,6 +1,8 @@
-//! Times Join Lines over every line of a generated buffer and counts the heap it leaves allocated.
+//! Times one editor action on a generated buffer and counts the heap it leaves allocated.
 //!
-//! BENCH_LINES: line count.
+//! BENCH_ACTION: join (Join Lines over every line, the default), backspace (Backspace from the end
+//! of the buffer) or move_line_up (Move Line Up from the last line). BENCH_LINES: the line count
+//! for join, otherwise the number of key presses.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
@@ -9,7 +11,7 @@ use std::{
 
 use editor::{
     Editor, EditorMode,
-    actions::{JoinLines, SelectAll},
+    actions::{Backspace, JoinLines, MoveLineUp, MoveToEnd, SelectAll},
 };
 use gpui::TestAppContext;
 use multi_buffer::MultiBuffer;
@@ -52,9 +54,20 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
         .map(|value| value.parse::<usize>().expect("BENCH_LINES"))
         .unwrap_or(1_000);
 
+    let action = std::env::var("BENCH_ACTION").unwrap_or_else(|_| "join".into());
+    let lines = match action.as_str() {
+        "join" => line_count,
+        "backspace" => line_count / 8 + 8,
+        "move_line_up" => line_count + 2,
+        other => panic!("unknown BENCH_ACTION {other}"),
+    };
     let mut text = String::new();
-    for index in 0..line_count {
+    for index in 0..lines {
         text.push_str(&format!("    item {:06}\n", index % 1_000_000));
+    }
+    if action == "move_line_up" {
+        // Leave the cursor on the last line after MoveToEnd.
+        text.pop();
     }
 
     cx.update(|cx| {
@@ -71,21 +84,49 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let live_before = LIVE_BYTES.load(Ordering::Relaxed);
 
+    if action != "join" {
+        window
+            .update(cx, |editor, window, cx| {
+                editor.move_to_end(&MoveToEnd, window, cx);
+            })
+            .unwrap();
+    }
     let start = Instant::now();
-    window
-        .update(cx, |editor, window, cx| {
-            editor.select_all(&SelectAll, window, cx);
-            editor.join_lines(&JoinLines, window, cx);
-        })
-        .unwrap();
+    match action.as_str() {
+        "join" => window
+            .update(cx, |editor, window, cx| {
+                editor.select_all(&SelectAll, window, cx);
+                editor.join_lines(&JoinLines, window, cx);
+            })
+            .unwrap(),
+        _ => {
+            for _ in 0..line_count {
+                window
+                    .update(cx, |editor, window, cx| {
+                        if action == "backspace" {
+                            editor.backspace(&Backspace, window, cx);
+                        } else {
+                            editor.move_line_up(&MoveLineUp, window, cx);
+                        }
+                    })
+                    .unwrap();
+            }
+        }
+    }
     let elapsed = start.elapsed();
     cx.run_until_parked();
     let live_after = LIVE_BYTES.load(Ordering::Relaxed);
 
     let result = window.update(cx, |editor, _, cx| editor.text(cx)).unwrap();
-    assert_eq!(result.lines().count(), 1, "the lines were not joined");
+    match action.as_str() {
+        "join" => assert_eq!(result.lines().count(), 1, "the lines were not joined"),
+        "backspace" => assert!(!result.is_empty() && result.len() <= text.len() - line_count),
+        _ => assert!(
+            result.starts_with(&text[..16]) && result[16..].starts_with(&text[text.len() - 15..])
+        ),
+    }
     println!(
-        "BENCH action=join lines={line_count} ms={:.3} heap_mb={:.2} hash={:016x}",
+        "BENCH action={action} lines={line_count} ms={:.3} heap_mb={:.2} hash={:016x}",
         elapsed.as_secs_f64() * 1e3,
         live_after.saturating_sub(live_before) as f64 / (1024.0 * 1024.0),
         fnv1a(result.as_bytes()),
