@@ -117,8 +117,7 @@ pub fn current_headless_renderer() -> anyhow::Result<Option<Box<dyn gpui::Platfo
 
     #[cfg(target_os = "linux")]
     {
-        gpui_wgpu::WgpuHeadlessRenderer::new()
-            .map(|renderer| Some(Box::new(renderer) as Box<dyn gpui::PlatformHeadlessRenderer>))
+        Ok(None)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
