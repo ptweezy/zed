@@ -1,8 +1,9 @@
 //! Times one editor action on a generated buffer and counts the heap it leaves allocated.
 //!
 //! BENCH_ACTION: join (Join Lines over every line, the default), backspace (Backspace from the end
-//! of the buffer) or move_line_up (Move Line Up from the last line). BENCH_LINES: the line count
-//! for join, otherwise the number of key presses.
+//! of the buffer), move_line_up (Move Line Up from the last line) or type_excerpts (type 200
+//! characters into the first excerpt of a multibuffer with BENCH_LINES one-line excerpts of one
+//! buffer). BENCH_LINES: the line count for join, otherwise the number of key presses. BENCH_WRAP: a soft wrap width in pixels.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering},
@@ -59,6 +60,7 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
         "join" => line_count,
         "backspace" => line_count / 8 + 8,
         "move_line_up" => line_count + 2,
+        "type_excerpts" => line_count * 10,
         other => panic!("unknown BENCH_ACTION {other}"),
     };
     let mut text = String::new();
@@ -78,13 +80,31 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
         release_channel::init(semver::Version::new(0, 0, 0), cx);
         editor::init(cx);
     });
-    let buffer = cx.update(|cx| MultiBuffer::build_simple(&text, cx));
+    let buffer = cx.update(|cx| {
+        if action == "type_excerpts" {
+            let ranges = (0..line_count as u32)
+                .map(|index| text::Point::new(index * 10, 0)..text::Point::new(index * 10, 15))
+                .collect();
+            MultiBuffer::build_multi([(text.as_str(), ranges)], cx)
+        } else {
+            MultiBuffer::build_simple(&text, cx)
+        }
+    });
     let window =
         cx.add_window(|window, cx| Editor::new(EditorMode::full(), buffer, None, window, cx));
     cx.run_until_parked();
+    if let Ok(width) = std::env::var("BENCH_WRAP") {
+        // 0 leaves lines unwrapped, as they are in Zed while a rewrap of a long line is pending.
+        let width: f32 = width.parse().expect("BENCH_WRAP");
+        window
+            .update(cx, |editor, _, cx| {
+                editor.set_wrap_width((width > 0.0).then(|| gpui::px(width)), cx);
+            })
+            .unwrap();
+    }
     let live_before = LIVE_BYTES.load(Ordering::Relaxed);
 
-    if action != "join" {
+    if action == "backspace" || action == "move_line_up" {
         window
             .update(cx, |editor, window, cx| {
                 editor.move_to_end(&MoveToEnd, window, cx);
@@ -99,6 +119,13 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
                 editor.join_lines(&JoinLines, window, cx);
             })
             .unwrap(),
+        "type_excerpts" => {
+            for _ in 0..200 {
+                window
+                    .update(cx, |editor, window, cx| editor.insert("a", window, cx))
+                    .unwrap();
+            }
+        }
         _ => {
             for _ in 0..line_count {
                 window
@@ -121,6 +148,7 @@ fn bench_bottom_up_edits(cx: &mut TestAppContext) {
     match action.as_str() {
         "join" => assert_eq!(result.lines().count(), 1, "the lines were not joined"),
         "backspace" => assert!(!result.is_empty() && result.len() <= text.len() - line_count),
+        "type_excerpts" => assert!(result.starts_with(&"a".repeat(200))),
         _ => assert!(
             result.starts_with(&text[..16]) && result[16..].starts_with(&text[text.len() - 15..])
         ),

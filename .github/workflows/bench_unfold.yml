@@ -1,0 +1,84 @@
+name: Measure block map sync on edits
+on:
+  push:
+    branches:
+      - bench-unfold-buffers-sync
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: ./script/linux
+      - name: Install lld
+        # .cargo/config.toml links with lld on aarch64 Linux.
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: sudo apt-get install -y lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20; free -g ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build both variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          binaries="$RUNNER_TEMP/binaries"
+          # The locator stays as it is on main; only the block map guard differs.
+          "$python" bench/locator_bench/set_variant.py before
+          "$python" bench/locator_bench/set_unfold_variant.py before
+          "$python" bench/locator_bench/build_variant.py "$binaries" before
+          "$python" bench/locator_bench/set_unfold_variant.py after
+          "$python" bench/locator_bench/build_variant.py "$binaries" after
+          git checkout -- crates/text/src/locator.rs crates/editor/src/display_map/block_map.rs
+          if cmp -s "$binaries/before-editor$suffix" "$binaries/after-editor$suffix"; then
+            echo "the two editor binaries are identical" >&2
+            exit 1
+          fi
+          ls -l "$binaries"
+      - name: Measure typing in a multibuffer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          "$python" bench/locator_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 11 \
+            editor:type_excerpts:100 editor:type_excerpts:1000 editor:type_excerpts:4000
+          mv results.tsv results-type.tsv
+      - name: Measure Join Lines over unwrapped lines
+        shell: bash
+        env:
+          BENCH_WRAP: "0"
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          "$python" bench/locator_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 11 \
+            editor:join:1000 editor:join:4000
+          mv results.tsv results-join.tsv
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unfold-${{ matrix.os }}
+          path: results-*.tsv
+          if-no-files-found: ignore
