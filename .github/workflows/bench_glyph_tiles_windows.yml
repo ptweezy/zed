@@ -1,0 +1,71 @@
+name: Measure glyph tile lookups on Windows with DirectWrite
+on:
+  push:
+    branches:
+      - bench-glyph-per-frame-windows
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    env:
+      CARGO_INCREMENTAL: "0"
+      BENCHES: realistic_ui
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          ./script/linux
+          # wgpu's headless renderer needs a Vulkan driver, and aarch64 Linux links with lld.
+          sudo apt-get install -y mesa-vulkan-drivers lld
+      - name: Use the C drive for the target dir
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=C:\\zed-target" >> "$GITHUB_ENV"
+      - name: Describe the machine
+        shell: bash
+        run: |
+          uname -a
+          case "$RUNNER_OS" in
+            Linux) lscpu | head -20 ;;
+            macOS) sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize ;;
+            Windows) powershell -NoProfile -Command "Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors" ;;
+          esac
+      - name: Build both variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          binaries="$RUNNER_TEMP/binaries"
+          suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; fi
+          "$python" bench/glyph_tile_bench/set_variant.py before
+          "$python" bench/glyph_tile_bench/build_variant.py "$binaries/before"
+          "$python" bench/glyph_tile_bench/set_variant.py after
+          "$python" bench/glyph_tile_bench/build_variant.py "$binaries/after"
+          for name in realistic_ui; do
+            if cmp -s "$binaries/before/$name$suffix" "$binaries/after/$name$suffix"; then
+              echo "the two $name binaries are identical" >&2
+              exit 1
+            fi
+          done
+          ls -l "$binaries"/*
+      - name: Measure
+        shell: bash
+        run: |
+          set -euo pipefail
+          python=$(command -v python3 || command -v python)
+          "$python" bench/glyph_tile_bench/measure.py "$RUNNER_TEMP/binaries" "$GITHUB_STEP_SUMMARY" 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glyph-tiles-${{ matrix.os }}
+          path: results.tsv
+          if-no-files-found: ignore
